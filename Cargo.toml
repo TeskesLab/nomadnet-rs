@@ -34,6 +34,7 @@ getrandom = "0.3"
 clap = { version = "4", features = ["derive"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 notify = { version = "8", optional = true }
+sha2 = "0.10.9"
 
 [features]
 default = []
@@ -43,3 +44,6 @@ serve = ["dep:clap", "dep:tracing-subscriber", "dep:notify", "tokio/rt-multi-thr
 name = "nomadnet-serve"
 path = "src/bin/nomadnet-serve/main.rs"
 required-features = ["serve"]
+
+[dev-dependencies]
+tempfile = "3.27.0"

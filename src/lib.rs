@@ -80,8 +80,8 @@ pub use node::{
 };
 pub use node::{CHUNK_TARGET_BYTES, MAX_PAGES_PER_FILE, MAX_RESPONSE_BYTES};
 pub use rrc::{
-    decode_envelope, encode_envelope, parse_rrc_url, HubLimits, HubStatus, RRCHubState, RRCMessage,
-    RrcEvent, SENT_IDS_CAPACITY,
+    decode_envelope, encode_envelope, parse_rrc_url, HubLimits, HubStatus, RRCHubState, RRCManager,
+    RRCMessage, RrcEvent, SENT_IDS_CAPACITY,
 };
 pub use types::{
     AnnounceKind, AnnounceStreamEntry, DeliveryMethod, DirectoryEntry, PeerEntry, TrustLevel,

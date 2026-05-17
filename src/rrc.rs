@@ -1,6 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ciborium::value::Value;
+use sha2::{Digest as _, Sha256};
 use tracing::debug;
 
 pub const RRC_VERSION: u64 = 1;
@@ -68,6 +71,13 @@ pub const H_NICK: &str = "n";
 pub const H_TEXT: &str = "t";
 pub const H_TS: &str = "ts";
 pub const H_MENTION: &str = "m";
+
+pub const HISTORY_DIR_NAME: &str = "rrc_history";
+pub const REGISTRY_FILENAME: &str = "rrc_hubs";
+pub const MAX_RECONNECT_BACKOFF_SECS: f64 = 60.0;
+pub const MIN_RECONNECT_BACKOFF_SECS: f64 = 1.0;
+pub const RECONNECT_BASE_SECS: f64 = 2.0;
+pub const MAX_RECONNECT_EXPONENT: u32 = 6;
 
 pub fn encode_envelope(env: &Value) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -386,6 +396,10 @@ pub struct RRCHubState {
     pub auto_who: bool,
     pub available_rooms: HashMap<String, Option<String>>,
     pub nick_override: Option<String>,
+    pub reconnect_attempts: u32,
+    pub manual_disconnect: bool,
+    pub active_room: Option<String>,
+    pub parted_rooms: HashSet<String>,
     pending_joins: HashSet<String>,
     pending_parts: HashSet<String>,
     silent_joins: HashSet<String>,
@@ -394,7 +408,9 @@ pub struct RRCHubState {
     sent_ids: VecDeque<Vec<u8>>,
     pending_pings: HashMap<Vec<u8>, (u64, Option<String>)>,
     own_hash: Vec<u8>,
-    nickname_fn: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    nickname_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    per_room_cap: Option<usize>,
+    history_write_failed: bool,
 }
 
 impl std::fmt::Debug for RRCHubState {
@@ -412,7 +428,7 @@ impl RRCHubState {
         own_hash: Vec<u8>,
         dest_name: Option<&str>,
         name: Option<&str>,
-        nickname_fn: Box<dyn Fn() -> Option<String> + Send + Sync>,
+        nickname_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     ) -> Self {
         Self {
             hub_hash: hub_hash.clone(),
@@ -438,6 +454,10 @@ impl RRCHubState {
             auto_who: false,
             available_rooms: HashMap::new(),
             nick_override: None,
+            reconnect_attempts: 0,
+            manual_disconnect: false,
+            active_room: None,
+            parted_rooms: HashSet::new(),
             pending_joins: HashSet::new(),
             pending_parts: HashSet::new(),
             silent_joins: HashSet::new(),
@@ -447,6 +467,8 @@ impl RRCHubState {
             own_hash,
             nickname_fn,
             pending_pings: HashMap::new(),
+            per_room_cap: None,
+            history_write_failed: false,
         }
     }
 
@@ -470,8 +492,18 @@ impl RRCHubState {
         }
     }
 
-    fn per_room_cap(&self) -> Option<usize> {
-        None
+    pub fn per_room_cap(&self) -> Option<usize> {
+        self.per_room_cap
+    }
+
+    pub fn set_per_room_cap(&mut self, cap: Option<usize>) {
+        self.per_room_cap = cap;
+    }
+
+    pub fn reconnect_backoff_secs(&self) -> f64 {
+        let exp = self.reconnect_attempts.min(MAX_RECONNECT_EXPONENT);
+        (RECONNECT_BASE_SECS.powi(exp as i32))
+            .clamp(MIN_RECONNECT_BACKOFF_SECS, MAX_RECONNECT_BACKOFF_SECS)
     }
 
     fn record_message(&mut self, msg: RRCMessage, local: bool) {
@@ -487,9 +519,12 @@ impl RRCHubState {
         }
         if !local {
             if let Some(ref room) = msg.room {
-                self.unread_rooms.insert(room.clone());
-                if msg.mention {
-                    self.mention_rooms.insert(room.clone());
+                let is_active = self.active_room.as_ref().is_some_and(|ar| ar == room);
+                if !is_active {
+                    self.unread_rooms.insert(room.clone());
+                    if msg.mention {
+                        self.mention_rooms.insert(room.clone());
+                    }
                 }
             }
         }
@@ -1100,6 +1135,609 @@ impl RRCHubState {
         self.silent_who_rooms.clear();
         self.status = HubStatus::Disconnected;
         self.status_text = "Disconnected".to_string();
+        self.manual_disconnect = false;
+    }
+
+    pub fn history_dir(&self, history_root: &Path) -> PathBuf {
+        let mut hub_key = hex::encode(&self.hub_hash);
+        if self.dest_name != DEFAULT_DEST_NAME {
+            let suffix = hex::encode(&Sha256::digest(self.dest_name.as_bytes())[..4]);
+            hub_key = format!("{}__{}", hub_key, suffix);
+        }
+        history_root.join(&hub_key)
+    }
+
+    pub fn history_path(&self, history_root: &Path, room: &str) -> PathBuf {
+        let room_hash = hex::encode(&Sha256::digest(room.as_bytes())[..4]);
+        let sanitized: String = room
+            .to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let truncated = if sanitized.len() > 64 {
+            &sanitized[..64]
+        } else {
+            &sanitized
+        };
+        let filename = if truncated.is_empty() {
+            format!("{}.log", room_hash)
+        } else {
+            format!("{}_{}.log", truncated, room_hash)
+        };
+        self.history_dir(history_root).join(filename)
+    }
+
+    pub fn ensure_history_dir(&self, history_root: &Path) -> std::io::Result<PathBuf> {
+        let dir = self.history_dir(history_root);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    pub fn append_history(&mut self, history_root: &Path, room: &str, msg: &RRCMessage) {
+        if room.is_empty() || room == "*" {
+            return;
+        }
+        if let Err(e) = self.ensure_history_dir(history_root) {
+            if !self.history_write_failed {
+                self.history_write_failed = true;
+                debug!(
+                    "history persistence failed, suppressing further warnings: {}",
+                    e
+                );
+            }
+            return;
+        }
+        let path = self.history_path(history_root, room);
+        let entry = self.history_entry_for(msg);
+        let mut buf = Vec::new();
+        if ciborium::ser::into_writer(&entry, &mut buf).is_err() {
+            return;
+        }
+        match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                if std::io::Write::write_all(&mut f, &buf).is_ok() {
+                    self.history_write_failed = false;
+                } else if !self.history_write_failed {
+                    self.history_write_failed = true;
+                    debug!("history write failed for room {}", room);
+                }
+            }
+            Err(e) => {
+                if !self.history_write_failed {
+                    self.history_write_failed = true;
+                    debug!("history open failed for room {}: {}", room, e);
+                }
+            }
+        }
+    }
+
+    pub fn delete_history(&self, history_root: &Path, room: &str) {
+        if room.is_empty() || room == "*" {
+            return;
+        }
+        let path = self.history_path(history_root, room);
+        if path.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub fn load_history(&mut self, history_root: &Path) {
+        let rooms: Vec<String> = self.messages.keys().cloned().collect();
+        for room in rooms {
+            if room.is_empty() || room == "*" {
+                continue;
+            }
+            let path = self.history_path(history_root, &room);
+            if !path.is_file() {
+                continue;
+            }
+            let data = match std::fs::read(&path) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            let cap = self.per_room_cap;
+            let mut window: VecDeque<Value> = if let Some(c) = cap {
+                VecDeque::with_capacity(c)
+            } else {
+                VecDeque::new()
+            };
+            let mut cursor = std::io::Cursor::new(&data);
+            while let Ok(v) = ciborium::de::from_reader::<Value, _>(&mut cursor) {
+                if let Some(c) = cap {
+                    if window.len() >= c {
+                        window.pop_front();
+                    }
+                }
+                window.push_back(v);
+            }
+            let mut msgs = Vec::new();
+            for entry in &window {
+                if let Some(m) = self.msg_from_history_entry(&room, entry) {
+                    msgs.push(m);
+                }
+            }
+            self.messages.insert(room, msgs);
+        }
+    }
+
+    fn history_entry_for(&self, msg: &RRCMessage) -> Value {
+        let mut pairs = vec![
+            (
+                Value::Text(H_KIND.to_string()),
+                Value::Text(msg.kind.clone()),
+            ),
+            (
+                Value::Text(H_TEXT.to_string()),
+                Value::Text(msg.text.clone()),
+            ),
+            (Value::Text(H_TS.to_string()), Value::Integer(msg.ts.into())),
+            (Value::Text(H_MENTION.to_string()), Value::Bool(msg.mention)),
+        ];
+        if let Some(ref src) = msg.src {
+            pairs.insert(
+                1,
+                (Value::Text(H_SRC.to_string()), Value::Bytes(src.clone())),
+            );
+        }
+        if let Some(ref nick) = msg.nick {
+            pairs.insert(
+                pairs.len() - 2,
+                (Value::Text(H_NICK.to_string()), Value::Text(nick.clone())),
+            );
+        }
+        Value::Map(pairs)
+    }
+
+    fn msg_from_history_entry(&self, room: &str, entry: &Value) -> Option<RRCMessage> {
+        let pairs = match entry {
+            Value::Map(p) => p,
+            _ => return None,
+        };
+        let get_h = |key: &str| -> Option<&Value> {
+            pairs
+                .iter()
+                .find(|(k, _)| get_str(k) == Some(key))
+                .map(|(_, v)| v)
+        };
+        let kind = get_h(H_KIND).and_then(get_str).unwrap_or("msg").to_string();
+        let src = get_h(H_SRC).and_then(get_bytes).map(|b| b.to_vec());
+        let nick = get_h(H_NICK).and_then(get_str).map(|s| s.to_string());
+        let text = get_h(H_TEXT).and_then(get_str).unwrap_or("").to_string();
+        let ts = get_h(H_TS).and_then(get_u64).unwrap_or(0);
+        let mention = get_h(H_MENTION)
+            .and_then(|v| match v {
+                Value::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(false);
+        Some(RRCMessage {
+            kind,
+            room: Some(room.to_string()),
+            src,
+            nick,
+            text,
+            ts,
+            mention,
+        })
+    }
+
+    pub fn compute_parted_rooms(&mut self) {
+        let joined: HashSet<String> = self.rooms.clone();
+        self.parted_rooms = self
+            .messages
+            .keys()
+            .filter(|r| !joined.contains(*r) && *r != "*")
+            .cloned()
+            .collect();
+    }
+
+    pub fn ensure_parted_room_buffer(&mut self, room: &str) {
+        self.messages.entry(room.to_string()).or_default();
+    }
+}
+
+pub struct RRCManager {
+    hubs: Vec<RRCHubState>,
+    active_hub_hash: Option<Vec<u8>>,
+    active_room: Option<String>,
+    storage_path: PathBuf,
+    history_per_room_cap: Option<usize>,
+    own_hash: Vec<u8>,
+    nickname_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    loaded: bool,
+    loading: bool,
+}
+
+impl std::fmt::Debug for RRCManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RRCManager")
+            .field("hub_count", &self.hubs.len())
+            .field(
+                "active_hub",
+                &self.active_hub_hash.as_ref().map(hex::encode),
+            )
+            .field("active_room", &self.active_room)
+            .field("loaded", &self.loaded)
+            .finish()
+    }
+}
+
+impl RRCManager {
+    pub fn new(
+        storage_path: PathBuf,
+        own_hash: Vec<u8>,
+        nickname_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Self {
+        Self {
+            hubs: Vec::new(),
+            active_hub_hash: None,
+            active_room: None,
+            storage_path,
+            history_per_room_cap: None,
+            own_hash,
+            nickname_fn,
+            loaded: false,
+            loading: false,
+        }
+    }
+
+    pub fn set_history_per_room_cap(&mut self, cap: Option<usize>) {
+        self.history_per_room_cap = cap;
+        for hub in &mut self.hubs {
+            hub.set_per_room_cap(cap);
+        }
+    }
+
+    pub fn add_hub(
+        &mut self,
+        hub_hash: Vec<u8>,
+        dest_name: Option<&str>,
+        name: Option<&str>,
+    ) -> usize {
+        let dn = dest_name.unwrap_or(DEFAULT_DEST_NAME);
+        for (idx, h) in self.hubs.iter().enumerate() {
+            if h.hub_hash == hub_hash && h.dest_name == dn {
+                return idx;
+            }
+        }
+        let mut hub = RRCHubState::new(
+            hub_hash,
+            self.own_hash.clone(),
+            Some(dn),
+            name,
+            Arc::clone(&self.nickname_fn),
+        );
+        hub.set_per_room_cap(self.history_per_room_cap);
+        self.hubs.push(hub);
+        let idx = self.hubs.len() - 1;
+        self.save();
+        idx
+    }
+
+    pub fn remove_hub(&mut self, hub_hash: &[u8], dest_name: Option<&str>) -> bool {
+        let dn = dest_name.unwrap_or(DEFAULT_DEST_NAME);
+        let pos = self
+            .hubs
+            .iter()
+            .position(|h| h.hub_hash == hub_hash && h.dest_name == dn);
+        if let Some(pos) = pos {
+            self.hubs.remove(pos);
+            if self.active_hub_hash.as_ref() == Some(&hub_hash.to_vec()) {
+                self.active_hub_hash = None;
+                self.active_room = None;
+            }
+            self.save();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn find_hub(&self, hub_hash: &[u8], dest_name: Option<&str>) -> Option<&RRCHubState> {
+        let dn = dest_name.unwrap_or(DEFAULT_DEST_NAME);
+        self.hubs
+            .iter()
+            .find(|h| h.hub_hash == hub_hash && h.dest_name == dn)
+    }
+
+    pub fn find_hub_mut(
+        &mut self,
+        hub_hash: &[u8],
+        dest_name: Option<&str>,
+    ) -> Option<&mut RRCHubState> {
+        let dn = dest_name.unwrap_or(DEFAULT_DEST_NAME);
+        self.hubs
+            .iter_mut()
+            .find(|h| h.hub_hash == hub_hash && h.dest_name == dn)
+    }
+
+    pub fn hubs(&self) -> &[RRCHubState] {
+        &self.hubs
+    }
+
+    pub fn hubs_mut(&mut self) -> &mut [RRCHubState] {
+        &mut self.hubs
+    }
+
+    pub fn hub(&self, index: usize) -> Option<&RRCHubState> {
+        self.hubs.get(index)
+    }
+
+    pub fn hub_mut(&mut self, index: usize) -> Option<&mut RRCHubState> {
+        self.hubs.get_mut(index)
+    }
+
+    pub fn set_active(&mut self, hub_hash: Option<&[u8]>, room: Option<&str>) {
+        if let Some(prev_hash) = self.active_hub_hash.take() {
+            if let Some(prev_hub) = self.find_hub_mut(&prev_hash, None) {
+                prev_hub.active_room = None;
+            }
+        }
+        if let Some(hh) = hub_hash {
+            self.active_hub_hash = Some(hh.to_vec());
+            self.active_room = room.map(|r| r.to_string());
+            if let Some(hub) = self.find_hub_mut(hh, None) {
+                hub.active_room = room.map(|r| r.to_string());
+                if let Some(r) = room {
+                    hub.mark_read(r);
+                }
+            }
+        } else {
+            self.active_hub_hash = None;
+            self.active_room = None;
+        }
+    }
+
+    pub fn active_room_for(&self, hub_hash: &[u8]) -> Option<&str> {
+        if self.active_hub_hash.as_ref() == Some(&hub_hash.to_vec()) {
+            self.active_room.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.hubs.iter().any(|h| !h.unread_rooms.is_empty())
+    }
+
+    pub fn registry_path(&self) -> PathBuf {
+        self.storage_path.join(REGISTRY_FILENAME)
+    }
+
+    pub fn history_root(&self) -> PathBuf {
+        self.storage_path.join(HISTORY_DIR_NAME)
+    }
+
+    pub fn load(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let path = self.registry_path();
+        if !path.is_file() {
+            return;
+        }
+        self.loading = true;
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(_) => {
+                self.loading = false;
+                return;
+            }
+        };
+        let root: Value = match ciborium::de::from_reader(&data[..]) {
+            Ok(v) => v,
+            Err(_) => {
+                self.loading = false;
+                return;
+            }
+        };
+        let root_pairs = match &root {
+            Value::Map(p) => p,
+            _ => {
+                self.loading = false;
+                return;
+            }
+        };
+        let entries_val = match root_pairs
+            .iter()
+            .find(|(k, _)| get_str(k) == Some("hubs"))
+            .map(|(_, v)| v)
+        {
+            Some(v) => v,
+            None => {
+                self.loading = false;
+                return;
+            }
+        };
+        let entries = match entries_val {
+            Value::Array(arr) => arr,
+            _ => {
+                self.loading = false;
+                return;
+            }
+        };
+        for entry_val in entries {
+            let entry_pairs = match entry_val {
+                Value::Map(p) => p,
+                _ => continue,
+            };
+            let get_s = |key: &str| -> Option<&str> {
+                entry_pairs
+                    .iter()
+                    .find(|(k, _)| get_str(k) == Some(key))
+                    .and_then(|(_, v)| get_str(v))
+            };
+            let get_b = |key: &str| -> Option<&[u8]> {
+                entry_pairs
+                    .iter()
+                    .find(|(k, _)| get_str(k) == Some(key))
+                    .and_then(|(_, v)| get_bytes(v))
+            };
+            let get_bool = |key: &str| -> Option<bool> {
+                entry_pairs
+                    .iter()
+                    .find(|(k, _)| get_str(k) == Some(key))
+                    .and_then(|(_, v)| match v {
+                        Value::Bool(b) => Some(*b),
+                        _ => None,
+                    })
+            };
+            let get_str_list = |key: &str| -> Vec<String> {
+                entry_pairs
+                    .iter()
+                    .find(|(k, _)| get_str(k) == Some(key))
+                    .and_then(|(_, v)| match v {
+                        Value::Array(arr) => Some(
+                            arr.iter()
+                                .filter_map(|e| get_str(e).map(|s| s.to_string()))
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            };
+
+            let hh = match get_b("hash") {
+                Some(b) => b.to_vec(),
+                None => continue,
+            };
+            let dn = get_s("dest_name");
+            let nm = get_s("name");
+
+            let rooms_to_join = get_str_list("rooms");
+            let parted = get_str_list("parted_rooms");
+            let ar = get_bool("auto_reconnect");
+            let al = get_bool("auto_list");
+            let aw = get_bool("auto_who");
+            let no = get_s("nick");
+
+            let idx = self.add_hub(hh, dn, nm);
+            let hub = &mut self.hubs[idx];
+
+            for r in rooms_to_join {
+                hub.add_room(&r);
+            }
+            for r in parted {
+                hub.ensure_parted_room_buffer(&r);
+            }
+            if let Some(ar) = ar {
+                hub.auto_reconnect = ar;
+            }
+            if let Some(al) = al {
+                hub.auto_list = al;
+            }
+            if let Some(aw) = aw {
+                hub.auto_who = aw;
+            }
+            if let Some(no) = no {
+                if !no.is_empty() {
+                    hub.nick_override = Some(no.to_string());
+                }
+            }
+        }
+        let history_root = self.history_root();
+        for hub in &mut self.hubs {
+            hub.load_history(&history_root);
+        }
+        self.loading = false;
+    }
+
+    pub fn save(&self) {
+        if self.loading {
+            return;
+        }
+        let path = self.registry_path();
+        let tmp_path = path.with_extension("tmp");
+        let mut entries = Vec::new();
+        for h in &self.hubs {
+            let joined: HashSet<String> = h.rooms.clone();
+            let parted: HashSet<String> = h
+                .messages
+                .keys()
+                .filter(|r| !joined.contains(*r) && *r != "*")
+                .cloned()
+                .collect();
+            let mut joined_sorted: Vec<String> = joined.into_iter().collect();
+            joined_sorted.sort();
+            let mut parted_sorted: Vec<String> = parted.into_iter().collect();
+            parted_sorted.sort();
+            let mut entry_pairs = vec![
+                (
+                    Value::Text("hash".to_string()),
+                    Value::Bytes(h.hub_hash.clone()),
+                ),
+                (
+                    Value::Text("dest_name".to_string()),
+                    Value::Text(h.dest_name.clone()),
+                ),
+                (Value::Text("name".to_string()), Value::Text(h.name.clone())),
+                (
+                    Value::Text("rooms".to_string()),
+                    Value::Array(joined_sorted.into_iter().map(Value::Text).collect()),
+                ),
+                (
+                    Value::Text("parted_rooms".to_string()),
+                    Value::Array(parted_sorted.into_iter().map(Value::Text).collect()),
+                ),
+                (
+                    Value::Text("auto_reconnect".to_string()),
+                    Value::Bool(h.auto_reconnect),
+                ),
+                (
+                    Value::Text("auto_list".to_string()),
+                    Value::Bool(h.auto_list),
+                ),
+                (Value::Text("auto_who".to_string()), Value::Bool(h.auto_who)),
+            ];
+            if let Some(ref nick) = h.nick_override {
+                if !nick.is_empty() {
+                    entry_pairs.push((Value::Text("nick".to_string()), Value::Text(nick.clone())));
+                }
+            }
+            entries.push(Value::Map(entry_pairs));
+        }
+        let root = Value::Map(vec![(
+            Value::Text("hubs".to_string()),
+            Value::Array(entries),
+        )]);
+        let mut buf = Vec::new();
+        if ciborium::ser::into_writer(&root, &mut buf).is_err() {
+            return;
+        }
+        match std::fs::File::create(&tmp_path) {
+            Ok(mut f) => {
+                use std::io::Write;
+                if f.write_all(&buf).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return;
+                }
+                let _ = f.flush();
+                let _ = f.sync_data();
+            }
+            Err(_) => return,
+        }
+        if std::fs::rename(&tmp_path, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        for hub in &mut self.hubs {
+            hub.manual_disconnect = true;
+            hub.reset_on_disconnect();
+        }
+        self.save();
     }
 }
 
@@ -1146,7 +1784,7 @@ mod tests {
             vec![0xBB; 16],
             None,
             None,
-            Box::new(|| Some("testnick".to_string())),
+            Arc::new(|| Some("testnick".to_string())),
         )
     }
 
@@ -1900,5 +2538,496 @@ mod tests {
         assert_eq!(limits.max_msg_body_bytes, DEFAULT_MAX_MSG_BYTES);
         assert_eq!(limits.max_rooms_per_session, DEFAULT_MAX_ROOMS);
         assert_eq!(limits.rate_limit_msgs_per_minute, DEFAULT_RATE_PER_MINUTE);
+    }
+
+    #[test]
+    fn test_reconnect_backoff_sequence() {
+        let mut hub = make_test_hub();
+        assert_eq!(hub.reconnect_backoff_secs(), 1.0);
+        hub.reconnect_attempts = 1;
+        assert_eq!(hub.reconnect_backoff_secs(), 2.0);
+        hub.reconnect_attempts = 2;
+        assert_eq!(hub.reconnect_backoff_secs(), 4.0);
+        hub.reconnect_attempts = 3;
+        assert_eq!(hub.reconnect_backoff_secs(), 8.0);
+        hub.reconnect_attempts = 4;
+        assert_eq!(hub.reconnect_backoff_secs(), 16.0);
+        hub.reconnect_attempts = 5;
+        assert_eq!(hub.reconnect_backoff_secs(), 32.0);
+        hub.reconnect_attempts = 6;
+        assert_eq!(hub.reconnect_backoff_secs(), 60.0);
+        hub.reconnect_attempts = 10;
+        assert_eq!(hub.reconnect_backoff_secs(), 60.0);
+    }
+
+    #[test]
+    fn test_per_room_cap_field() {
+        let mut hub = make_test_hub();
+        assert!(hub.per_room_cap().is_none());
+        hub.set_per_room_cap(Some(50));
+        assert_eq!(hub.per_room_cap(), Some(50));
+    }
+
+    #[test]
+    fn test_active_room_suppresses_unread() {
+        let mut hub = make_test_hub();
+        hub.active_room = Some("general".to_string());
+        hub.add_room("general");
+
+        let msg = RRCMessage {
+            kind: "msg".to_string(),
+            room: Some("general".to_string()),
+            src: Some(vec![0xDD; 16]),
+            nick: Some("alice".to_string()),
+            text: "hello".to_string(),
+            ts: 1000,
+            mention: true,
+        };
+        hub.record_message(msg, false);
+        assert!(!hub.unread_rooms.contains("general"));
+        assert!(!hub.mention_rooms.contains("general"));
+
+        let msg2 = RRCMessage {
+            kind: "msg".to_string(),
+            room: Some("other".to_string()),
+            src: Some(vec![0xDD; 16]),
+            nick: Some("alice".to_string()),
+            text: "hello other".to_string(),
+            ts: 1001,
+            mention: false,
+        };
+        hub.record_message(msg2, false);
+        assert!(hub.unread_rooms.contains("other"));
+    }
+
+    #[test]
+    fn test_manual_disconnect_field() {
+        let mut hub = make_test_hub();
+        assert!(!hub.manual_disconnect);
+        hub.manual_disconnect = true;
+        hub.reset_on_disconnect();
+        assert!(!hub.manual_disconnect);
+    }
+
+    #[test]
+    fn test_history_dir_default_dest() {
+        let hub = make_test_hub();
+        let root = Path::new("/tmp/test_history");
+        let dir = hub.history_dir(root);
+        assert_eq!(
+            dir,
+            PathBuf::from(format!("/tmp/test_history/{}", hex::encode([0xAA; 16])))
+        );
+    }
+
+    #[test]
+    fn test_history_dir_custom_dest() {
+        let hub = RRCHubState::new(
+            vec![0xAA; 16],
+            vec![0xBB; 16],
+            Some("custom.hub"),
+            None,
+            Arc::new(|| Some("nick".to_string())),
+        );
+        let root = Path::new("/tmp/test_history");
+        let dir = hub.history_dir(root);
+        let expected_suffix = hex::encode(&Sha256::digest(b"custom.hub")[..4]);
+        assert_eq!(
+            dir,
+            PathBuf::from(format!(
+                "/tmp/test_history/{}__{}",
+                hex::encode([0xAA; 16]),
+                expected_suffix
+            ))
+        );
+    }
+
+    #[test]
+    fn test_history_path_sanitization() {
+        let hub = make_test_hub();
+        let root = Path::new("/tmp/test_history");
+        let path = hub.history_path(root, "general chat");
+        let expected_hash = hex::encode(&Sha256::digest(b"general chat")[..4]);
+        assert!(path.to_string_lossy().contains("general_chat_"));
+        assert!(path
+            .to_string_lossy()
+            .ends_with(&format!("{}.log", expected_hash)));
+    }
+
+    #[test]
+    fn test_history_path_empty_room() {
+        let hub = make_test_hub();
+        let root = Path::new("/tmp/test_history");
+        let path = hub.history_path(root, "");
+        let expected_hash = hex::encode(&Sha256::digest(b"")[..4]);
+        assert!(path
+            .to_string_lossy()
+            .ends_with(&format!("{}.log", expected_hash)));
+    }
+
+    #[test]
+    fn test_append_and_load_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_root = tmp.path().to_path_buf();
+        let mut hub = make_test_hub();
+        hub.add_room("general");
+
+        let msg = RRCMessage {
+            kind: "msg".to_string(),
+            room: Some("general".to_string()),
+            src: Some(vec![0xDD; 16]),
+            nick: Some("alice".to_string()),
+            text: "hello from history".to_string(),
+            ts: 12345,
+            mention: false,
+        };
+        hub.append_history(&history_root, "general", &msg);
+
+        let msg2 = RRCMessage {
+            kind: "msg".to_string(),
+            room: Some("general".to_string()),
+            src: Some(vec![0xEE; 16]),
+            nick: Some("bob".to_string()),
+            text: "second message".to_string(),
+            ts: 12350,
+            mention: true,
+        };
+        hub.append_history(&history_root, "general", &msg2);
+
+        let mut hub2 = make_test_hub();
+        hub2.add_room("general");
+        hub2.load_history(&history_root);
+
+        let msgs = hub2.get_messages("general");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text, "hello from history");
+        assert_eq!(msgs[1].text, "second message");
+        assert!(msgs[1].mention);
+    }
+
+    #[test]
+    fn test_load_history_with_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_root = tmp.path().to_path_buf();
+        let mut hub = make_test_hub();
+        hub.add_room("general");
+
+        for i in 0..10 {
+            let msg = RRCMessage {
+                kind: "msg".to_string(),
+                room: Some("general".to_string()),
+                src: Some(vec![0xDD; 16]),
+                nick: Some("alice".to_string()),
+                text: format!("msg {}", i),
+                ts: 1000 + i,
+                mention: false,
+            };
+            hub.append_history(&history_root, "general", &msg);
+        }
+
+        let mut hub2 = make_test_hub();
+        hub2.add_room("general");
+        hub2.set_per_room_cap(Some(5));
+        hub2.load_history(&history_root);
+
+        let msgs = hub2.get_messages("general");
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(msgs[0].text, "msg 5");
+        assert_eq!(msgs[4].text, "msg 9");
+    }
+
+    #[test]
+    fn test_delete_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_root = tmp.path().to_path_buf();
+        let mut hub = make_test_hub();
+
+        let msg = RRCMessage {
+            kind: "msg".to_string(),
+            room: Some("general".to_string()),
+            src: None,
+            nick: None,
+            text: "test".to_string(),
+            ts: 1000,
+            mention: false,
+        };
+        hub.append_history(&history_root, "general", &msg);
+        let path = hub.history_path(&history_root, "general");
+        assert!(path.is_file());
+
+        hub.delete_history(&history_root, "general");
+        assert!(!path.is_file());
+    }
+
+    #[test]
+    fn test_append_history_skips_star_room() {
+        let tmp = tempfile::tempdir().unwrap();
+        let history_root = tmp.path().to_path_buf();
+        let mut hub = make_test_hub();
+
+        let msg = RRCMessage {
+            kind: "msg".to_string(),
+            room: None,
+            src: None,
+            nick: None,
+            text: "test".to_string(),
+            ts: 1000,
+            mention: false,
+        };
+        hub.append_history(&history_root, "*", &msg);
+
+        let dir = hub.history_dir(&history_root);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_compute_parted_rooms() {
+        let mut hub = make_test_hub();
+        hub.add_room("general");
+        hub.messages.insert("old_room".to_string(), vec![]);
+        hub.compute_parted_rooms();
+        assert!(hub.parted_rooms.contains("old_room"));
+        assert!(!hub.parted_rooms.contains("general"));
+    }
+
+    #[test]
+    fn test_manager_add_find_remove_hub() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+
+        let idx = mgr.add_hub(vec![0xAA; 16], None, Some("TestHub"));
+        assert_eq!(idx, 0);
+        assert_eq!(mgr.hubs().len(), 1);
+        assert_eq!(mgr.hub(0).unwrap().name, "TestHub");
+
+        assert!(mgr.find_hub(&[0xAA; 16], None).is_some());
+        assert!(mgr.find_hub(&[0xFF; 16], None).is_none());
+
+        let idx2 = mgr.add_hub(vec![0xAA; 16], None, Some("Dup"));
+        assert_eq!(idx2, 0);
+        assert_eq!(mgr.hubs().len(), 1);
+
+        assert!(mgr.remove_hub(&[0xAA; 16], None));
+        assert_eq!(mgr.hubs().len(), 0);
+        assert!(!mgr.remove_hub(&[0xAA; 16], None));
+    }
+
+    #[test]
+    fn test_manager_set_active_and_unread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr.add_hub(vec![0xAA; 16], None, None);
+        mgr.add_hub(vec![0xCC; 16], None, None);
+
+        mgr.set_active(Some(&[0xAA; 16]), Some("general"));
+        assert_eq!(mgr.active_room_for(&[0xAA; 16]), Some("general"));
+        assert!(mgr.active_room_for(&[0xCC; 16]).is_none());
+
+        let hub0 = mgr.hub_mut(0).unwrap();
+        hub0.add_room("general");
+        let msg = RRCMessage {
+            kind: "msg".to_string(),
+            room: Some("general".to_string()),
+            src: Some(vec![0xDD; 16]),
+            nick: Some("alice".to_string()),
+            text: "hello".to_string(),
+            ts: 1000,
+            mention: false,
+        };
+        hub0.record_message(msg, false);
+        assert!(!hub0.unread_rooms.contains("general"));
+
+        let msg2 = RRCMessage {
+            kind: "msg".to_string(),
+            room: Some("other".to_string()),
+            src: Some(vec![0xDD; 16]),
+            nick: Some("alice".to_string()),
+            text: "hello other".to_string(),
+            ts: 1001,
+            mention: false,
+        };
+        hub0.record_message(msg2, false);
+        assert!(hub0.unread_rooms.contains("other"));
+
+        assert!(mgr.has_unread());
+
+        mgr.set_active(None, None);
+        assert!(mgr.active_room_for(&[0xAA; 16]).is_none());
+    }
+
+    #[test]
+    fn test_manager_save_load_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        {
+            let mut mgr = RRCManager::new(
+                tmp.path().to_path_buf(),
+                vec![0xBB; 16],
+                Arc::new(|| Some("nick".to_string())),
+            );
+            let idx = mgr.add_hub(vec![0xAA; 16], None, Some("TestHub"));
+            let hub = mgr.hub_mut(idx).unwrap();
+            hub.add_room("general");
+            hub.add_room("random");
+            hub.auto_reconnect = true;
+            hub.nick_override = Some("my_nick".to_string());
+            hub.ensure_parted_room_buffer("old_room");
+            mgr.save();
+        }
+
+        let mut mgr2 = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr2.load();
+
+        assert_eq!(mgr2.hubs().len(), 1);
+        let hub = mgr2.hub(0).unwrap();
+        assert_eq!(hub.hub_hash, vec![0xAA; 16]);
+        assert_eq!(hub.name, "TestHub");
+        assert!(hub.rooms.contains("general"));
+        assert!(hub.rooms.contains("random"));
+        assert!(hub.auto_reconnect);
+        assert_eq!(hub.nick_override.as_deref(), Some("my_nick"));
+        assert!(hub.messages.contains_key("old_room"));
+        assert!(!hub.rooms.contains("old_room"));
+    }
+
+    #[test]
+    fn test_manager_load_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr.load();
+        assert_eq!(mgr.hubs().len(), 0);
+    }
+
+    #[test]
+    fn test_manager_load_idempotent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr.add_hub(vec![0xAA; 16], None, None);
+        mgr.save();
+        mgr.load();
+        mgr.load();
+        assert_eq!(mgr.hubs().len(), 1);
+    }
+
+    #[test]
+    fn test_manager_shutdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr.add_hub(vec![0xAA; 16], None, None);
+        mgr.hub_mut(0).unwrap().status = HubStatus::Connected;
+        mgr.shutdown();
+        assert_eq!(mgr.hub(0).unwrap().status, HubStatus::Disconnected);
+    }
+
+    #[test]
+    fn test_manager_remove_hub_clears_active() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr.add_hub(vec![0xAA; 16], None, None);
+        mgr.set_active(Some(&[0xAA; 16]), Some("general"));
+        assert!(mgr.active_room_for(&[0xAA; 16]).is_some());
+
+        mgr.remove_hub(&[0xAA; 16], None);
+        assert!(mgr.active_hub_hash.is_none());
+        assert!(mgr.active_room.is_none());
+    }
+
+    #[test]
+    fn test_manager_custom_dest_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr.add_hub(vec![0xAA; 16], None, None);
+        mgr.add_hub(vec![0xAA; 16], Some("custom.hub"), None);
+
+        assert_eq!(mgr.hubs().len(), 2);
+        assert!(mgr.find_hub(&[0xAA; 16], None).is_some());
+        assert!(mgr.find_hub(&[0xAA; 16], Some("custom.hub")).is_some());
+    }
+
+    #[test]
+    fn test_manager_history_per_room_cap_propagates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr.set_history_per_room_cap(Some(100));
+        mgr.add_hub(vec![0xAA; 16], None, None);
+        assert_eq!(mgr.hub(0).unwrap().per_room_cap(), Some(100));
+        mgr.set_history_per_room_cap(Some(200));
+        assert_eq!(mgr.hub(0).unwrap().per_room_cap(), Some(200));
+    }
+
+    #[test]
+    fn test_history_roundtrip_with_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        {
+            let mut mgr = RRCManager::new(
+                tmp.path().to_path_buf(),
+                vec![0xBB; 16],
+                Arc::new(|| Some("nick".to_string())),
+            );
+            let idx = mgr.add_hub(vec![0xAA; 16], None, Some("HistoryHub"));
+            let history_root = mgr.history_root();
+            let hub = mgr.hub_mut(idx).unwrap();
+            hub.add_room("general");
+            let msg = RRCMessage {
+                kind: "msg".to_string(),
+                room: Some("general".to_string()),
+                src: Some(vec![0xDD; 16]),
+                nick: Some("alice".to_string()),
+                text: "persisted message".to_string(),
+                ts: 99999,
+                mention: false,
+            };
+            hub.append_history(&history_root, "general", &msg);
+            mgr.save();
+        }
+
+        let mut mgr2 = RRCManager::new(
+            tmp.path().to_path_buf(),
+            vec![0xBB; 16],
+            Arc::new(|| Some("nick".to_string())),
+        );
+        mgr2.load();
+        let hub = mgr2.hub(0).unwrap();
+        let msgs = hub.get_messages("general");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].text, "persisted message");
+        assert_eq!(msgs[0].nick.as_deref(), Some("alice"));
     }
 }
