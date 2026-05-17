@@ -66,6 +66,7 @@
 pub mod browser;
 pub mod directory;
 pub mod micron;
+pub mod micron_parser;
 pub mod node;
 pub mod rrc;
 pub mod types;
@@ -74,6 +75,10 @@ pub mod util;
 pub use browser::{parse_url_fields, NomadBrowser, ParsedUrlFields};
 pub use directory::{associated_lxmf_dest_hash, is_nomadnet_announce, NomadDirectory};
 pub use micron::{MicronBuilder, TableAlign};
+pub use micron_parser::{
+    InlineSegment, MicronAlign, MicronBlock, MicronDocument, MicronParser, MicronStyle,
+    ParserTableAlign,
+};
 pub use node::{
     base_path_from_paginated, build_paginated_page, paginate_path, split_into_chunks, FileCache,
     FileEntry, NomadNode, PageCache,
