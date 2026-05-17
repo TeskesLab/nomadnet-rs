@@ -10,9 +10,11 @@ Zero-application-logic dependencies — works with any RNS-based project.
 ## Features
 
 - **Node hosting** — serve `.mu` (Micron) pages and binary files over RNS Link request/response
-- **Node discovery** — track announced NomadNet nodes from RNS transport
+- **Node discovery** — track announced NomadNet nodes from RNS transport with typed announce streams
 - **Node browsing** — fetch pages and files from remote NomadNet nodes via [`NomadBrowser`]
-- **Micron markup** — fluent builder for NomadNet page content, including tables and partials
+- **Micron markup** — fluent builder for NomadNet page content, including tables, partials, and truecolor
+- **RRC protocol** — full RRC (Reticulum Relay Chat) client with CBOR encoding, room management, mention detection
+- **Unicode utilities** — `sanitize_name()` and `strip_modifiers()` for display name normalization
 
 ## `nomadnet-serve` Binary
 
@@ -20,7 +22,7 @@ The `nomadnet-serve` binary serves static `.mu` files from a folder as a NomadNe
 
 ```toml
 [dependencies]
-nomadnet-rs = { version = "0.1", features = ["serve"] }
+nomadnet-rs = { version = "0.3", features = ["serve"] }
 ```
 
 ```bash
@@ -48,7 +50,7 @@ Drop `.mu` files in the pages directory. If no `index.mu` exists, one is auto-ge
 
 ```toml
 [dependencies]
-nomadnet-rs = "0.1"
+nomadnet-rs = "0.3"
 rns-core = "0.1"
 rns-crypto = "0.1"
 rns-net = "0.5"
@@ -139,8 +141,32 @@ browser.fetch_file(&node, dest_hash, sig_pub, "/file/readme.txt", None)?;
 match events.recv().await {
     Some(BrowseEvent::PageReceived { content, .. }) => { /* handle page */ },
     Some(BrowseEvent::FileReceived { content, path, .. }) => { /* handle file */ },
+    Some(BrowseEvent::RrcLinkReceived { hub_hash, dest_name, room, .. }) => {
+        /* connect to RRC hub and join room */
+    }
     _ => {}
 }
+```
+
+### RRC chat protocol
+
+```rust
+use nomadnet_rs::{RRCHubState, RrcEvent, parse_rrc_url};
+
+// Parse an rrc:// URL
+let (hash, dest_name, room) = parse_rrc_url("rrc://aabbccddeeff00112233445566778899/general").unwrap();
+
+// Create hub state
+let mut hub = RRCHubState::new(hash, my_identity_hash, dest_name.as_deref(), None,
+    Box::new(|| Some("mynick".to_string())));
+
+// Build protocol packets (send via RNS Link)
+let hello = hub.build_hello();
+let join = hub.build_join("general", None, false);
+let msg = hub.build_message("general", "Hello world!").unwrap();
+
+// Handle incoming CBOR packets
+let events: Vec<RrcEvent> = hub.handle_packet(&incoming_bytes);
 ```
 
 ## Modules
@@ -149,9 +175,11 @@ match events.recv().await {
 |--------|-------------|
 | [`node`] | `NomadNode` + `PageCache` + `FileCache` — serve pages and files via RNS Link request/response |
 | [`micron`] | `MicronBuilder` + `TableAlign` — fluent API for NomadNet page markup |
-| [`directory`] | `NomadDirectory` — track discovered NomadNet nodes from announces |
-| [`browser`] | `NomadBrowser` — fetch pages and files from remote nodes, with URL field parsing |
-| [`types`] | Shared types: `NodeConfig`, `BrowseEvent`, `DirectoryEntry`, `NomadError` |
+| [`directory`] | `NomadDirectory` — track discovered NomadNet nodes with typed announce streams (node/peer/pn) |
+| [`browser`] | `NomadBrowser` — fetch pages and files from remote nodes, with URL field parsing and `rrc://` links |
+| [`rrc`] | `RRCHubState` + `RrcEvent` — RRC protocol client for IRC-like chat over Reticulum |
+| [`util`] | `sanitize_name()` + `strip_modifiers()` — Unicode display name normalization |
+| [`types`] | Shared types: `NodeConfig`, `BrowseEvent`, `DirectoryEntry`, `AnnounceKind`, `NomadError` |
 
 ## Architecture Notes
 

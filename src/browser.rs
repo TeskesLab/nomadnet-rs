@@ -367,6 +367,25 @@ impl NomadBrowser {
         };
         self.fetch_with_data(node, dest_hash, sig_pub_bytes, path, &request_data)
     }
+
+    pub fn handle_rrc_link(&self, url: &str) -> Result<(), String> {
+        let (hash_bytes, dest_name, room) =
+            crate::rrc::parse_rrc_url(url).ok_or("invalid rrc:// URL")?;
+
+        let hub_hash: [u8; 16] = hash_bytes
+            .try_into()
+            .map_err(|_| "hub hash must be 16 bytes")?;
+
+        self.emit_event(
+            BrowseEvent::RrcLinkReceived {
+                hub_hash,
+                dest_name,
+                room,
+            },
+            "RrcLinkReceived",
+        );
+        Ok(())
+    }
 }
 
 impl Default for NomadBrowser {
@@ -664,5 +683,71 @@ mod tests {
             }
             _ => panic!("expected PageReceived event, got {event:?}"),
         }
+    }
+
+    #[test]
+    fn rrc_link_parses_and_emits_event() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+
+        browser
+            .handle_rrc_link("rrc://aabbccddeeff00112233445566778899/general")
+            .unwrap();
+
+        let event = events.try_recv().expect("expected RrcLinkReceived event");
+        match event {
+            BrowseEvent::RrcLinkReceived {
+                hub_hash,
+                dest_name,
+                room,
+            } => {
+                assert_eq!(
+                    hub_hash,
+                    hex::decode("aabbccddeeff00112233445566778899")
+                        .unwrap()
+                        .as_slice()
+                );
+                assert!(dest_name.is_none());
+                assert_eq!(room, Some("general".to_string()));
+            }
+            _ => panic!("expected RrcLinkReceived, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn rrc_link_with_dest_name_and_room() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+
+        browser
+            .handle_rrc_link("rrc://aabbccddeeff00112233445566778899:myhub/#chat")
+            .unwrap();
+
+        let event = events.try_recv().expect("expected event");
+        match event {
+            BrowseEvent::RrcLinkReceived {
+                hub_hash,
+                dest_name,
+                room,
+            } => {
+                assert_eq!(
+                    hub_hash,
+                    hex::decode("aabbccddeeff00112233445566778899")
+                        .unwrap()
+                        .as_slice()
+                );
+                assert_eq!(dest_name, Some("myhub".to_string()));
+                assert_eq!(room, Some("chat".to_string()));
+            }
+            _ => panic!("expected RrcLinkReceived, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn rrc_link_invalid_url_returns_error() {
+        let browser = NomadBrowser::new();
+        assert!(browser.handle_rrc_link("not_a_url").is_err());
+        assert!(browser.handle_rrc_link("rrc://not_hex/general").is_err());
+        assert!(browser.handle_rrc_link("rrc://aabb/general").is_err());
     }
 }

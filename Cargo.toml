@@ -1,12 +1,12 @@
 [package]
 name = "nomadnet-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Rust library for NomadNet Node Hosting and browsing over Reticulum"
 license = "MIT"
 repository = "https://github.com/TeskesLab/nomadnet-rs"
 authors = ["Teske's Lab", "Lucas Teske <lucas@teske.com.br>", "Mister Maluco <teskeslab@lucasteske.dev>"]
-keywords = ["nomadnet", "reticulum", "rns", "mesh-network", "nomad"]
+keywords = ["nomadnet", "reticulum", "rns", "mesh-network", "nomad", "rrc", "chat", "irc"]
 categories = ["network-programming", "asynchronous"]
 readme = "README.md"
 rust-version = "1.75"
@@ -26,6 +26,11 @@ tokio-util = "0.7"
 thiserror = "1"
 tracing = "0.1"
 hex = "0.4"
+unicode-normalization = "0.1"
+unicode-properties = "0.1"
+ciborium = "0.2"
+fancy-regex = "0.18"
+getrandom = "0.3"
 clap = { version = "4", features = ["derive"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 notify = { version = "8", optional = true }

@@ -67,7 +67,9 @@ pub mod browser;
 pub mod directory;
 pub mod micron;
 pub mod node;
+pub mod rrc;
 pub mod types;
+pub mod util;
 
 pub use browser::{parse_url_fields, NomadBrowser, ParsedUrlFields};
 pub use directory::{associated_lxmf_dest_hash, is_nomadnet_announce, NomadDirectory};
@@ -77,5 +79,12 @@ pub use node::{
     FileEntry, NomadNode, PageCache,
 };
 pub use node::{CHUNK_TARGET_BYTES, MAX_PAGES_PER_FILE, MAX_RESPONSE_BYTES};
-pub use types::DirectoryEntry;
-pub use types::{BrowseEvent, NodeConfig, NomadError};
+pub use rrc::{
+    decode_envelope, encode_envelope, parse_rrc_url, HubLimits, HubStatus, RRCHubState, RRCMessage,
+    RrcEvent, SENT_IDS_CAPACITY,
+};
+pub use types::{AnnounceKind, AnnounceStreamEntry, DirectoryEntry};
+pub use types::{
+    BrowseEvent, NodeConfig, NomadError, ANNOUNCE_STREAM_MAXLENGTH, MAX_DIRECTORY_ENTRIES,
+};
+pub use util::{sanitize_name, strip_modifiers};

@@ -1,22 +1,50 @@
+use std::collections::VecDeque;
+
 use rns_core::destination::destination_hash;
 use rns_net::AnnouncedIdentity;
 use tracing::debug;
 
-use crate::types::{DirectoryEntry, MAX_DIRECTORY_ENTRIES};
+use crate::types::{
+    AnnounceKind, AnnounceStreamEntry, DirectoryEntry, ANNOUNCE_STREAM_MAXLENGTH,
+    MAX_DIRECTORY_ENTRIES,
+};
 
-/// Tracks discovered NomadNet nodes from RNS transport announces.
-///
-/// Feed it [`AnnouncedIdentity`] events from your RNS callbacks. Only announces
-/// whose destination hash matches `nomadnetwork.node` for the announcer's
-/// identity are kept.
 pub struct NomadDirectory {
     entries: Vec<DirectoryEntry>,
+    node_announces: VecDeque<AnnounceStreamEntry>,
+    peer_announces: VecDeque<AnnounceStreamEntry>,
+    pn_announces: VecDeque<AnnounceStreamEntry>,
+}
+
+fn compact_stream(stream: &mut VecDeque<AnnounceStreamEntry>, source_hash: &[u8; 16]) {
+    stream.retain(|e| &e.source_hash != source_hash);
+}
+
+fn truncate_stream(stream: &mut VecDeque<AnnounceStreamEntry>) {
+    while stream.len() > ANNOUNCE_STREAM_MAXLENGTH {
+        stream.pop_back();
+    }
+}
+
+fn remove_from_stream_by_timestamp(
+    stream: &mut VecDeque<AnnounceStreamEntry>,
+    timestamp: f64,
+) -> bool {
+    if let Some(pos) = stream.iter().position(|e| e.timestamp == timestamp) {
+        stream.remove(pos);
+        true
+    } else {
+        false
+    }
 }
 
 impl NomadDirectory {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
+            node_announces: VecDeque::new(),
+            peer_announces: VecDeque::new(),
+            pn_announces: VecDeque::new(),
         }
     }
 
@@ -65,6 +93,118 @@ impl NomadDirectory {
                 self.entries.truncate(MAX_DIRECTORY_ENTRIES);
             }
         }
+
+        self.add_node_announce(
+            announced.dest_hash.0,
+            announced.app_data.clone(),
+            announced.received_at,
+            true,
+        );
+    }
+
+    fn add_node_announce(
+        &mut self,
+        source_hash: [u8; 16],
+        app_data: Option<Vec<u8>>,
+        timestamp: f64,
+        compact: bool,
+    ) {
+        Self::push_announce(
+            &mut self.node_announces,
+            AnnounceKind::Node,
+            source_hash,
+            app_data,
+            timestamp,
+            compact,
+        );
+    }
+
+    pub fn add_peer_announce(
+        &mut self,
+        source_hash: [u8; 16],
+        app_data: Option<Vec<u8>>,
+        timestamp: f64,
+        compact: bool,
+    ) {
+        Self::push_announce(
+            &mut self.peer_announces,
+            AnnounceKind::Peer,
+            source_hash,
+            app_data,
+            timestamp,
+            compact,
+        );
+    }
+
+    pub fn add_pn_announce(
+        &mut self,
+        source_hash: [u8; 16],
+        app_data: Option<Vec<u8>>,
+        timestamp: f64,
+        compact: bool,
+    ) {
+        Self::push_announce(
+            &mut self.pn_announces,
+            AnnounceKind::Pn,
+            source_hash,
+            app_data,
+            timestamp,
+            compact,
+        );
+    }
+
+    fn push_announce(
+        stream: &mut VecDeque<AnnounceStreamEntry>,
+        kind: AnnounceKind,
+        source_hash: [u8; 16],
+        app_data: Option<Vec<u8>>,
+        timestamp: f64,
+        compact: bool,
+    ) {
+        if compact {
+            compact_stream(stream, &source_hash);
+        }
+        stream.push_front(AnnounceStreamEntry {
+            timestamp,
+            source_hash,
+            app_data,
+            kind,
+        });
+        truncate_stream(stream);
+    }
+
+    pub fn announce_stream(&self) -> Vec<&AnnounceStreamEntry> {
+        let total = self.node_announces.len() + self.peer_announces.len() + self.pn_announces.len();
+        let mut result = Vec::with_capacity(total);
+        result.extend(self.node_announces.iter());
+        result.extend(self.peer_announces.iter());
+        result.extend(self.pn_announces.iter());
+        result
+    }
+
+    pub fn remove_announce_by_timestamp(&mut self, timestamp: f64) -> bool {
+        if remove_from_stream_by_timestamp(&mut self.node_announces, timestamp) {
+            return true;
+        }
+        if remove_from_stream_by_timestamp(&mut self.peer_announces, timestamp) {
+            return true;
+        }
+        if remove_from_stream_by_timestamp(&mut self.pn_announces, timestamp) {
+            return true;
+        }
+        false
+    }
+
+    pub fn node_announces(&self) -> &VecDeque<AnnounceStreamEntry> {
+        &self.node_announces
+    }
+
+    pub fn peer_announces(&self) -> &VecDeque<AnnounceStreamEntry> {
+        &self.peer_announces
+    }
+
+    pub fn pn_announces(&self) -> &VecDeque<AnnounceStreamEntry> {
+        &self.pn_announces
     }
 
     pub fn known_nodes(&self) -> &[DirectoryEntry] {
@@ -268,5 +408,147 @@ mod tests {
         let identity = [0x42; 16];
         let expected = destination_hash("lxmf", &["delivery"], Some(&identity));
         assert_eq!(associated_lxmf_dest_hash(&identity), expected);
+    }
+
+    #[test]
+    fn test_handle_announce_adds_to_node_stream() {
+        let mut dir = NomadDirectory::new();
+        let identity = [0xA1; 16];
+        let announced = make_announced(identity, Some(b"StreamNode".to_vec()));
+        let expected_dest = announced.dest_hash.0;
+        dir.handle_announce(&announced);
+
+        assert_eq!(dir.node_announces().len(), 1);
+        let entry = &dir.node_announces()[0];
+        assert_eq!(entry.kind, AnnounceKind::Node);
+        assert_eq!(entry.source_hash, expected_dest);
+        assert_eq!(entry.app_data.as_deref(), Some(b"StreamNode".as_slice()));
+    }
+
+    #[test]
+    fn test_add_peer_announce() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0xB1; 16];
+        dir.add_peer_announce(hash, Some(b"PeerData".to_vec()), 100.0, false);
+
+        assert_eq!(dir.peer_announces().len(), 1);
+        assert_eq!(dir.peer_announces()[0].kind, AnnounceKind::Peer);
+        assert_eq!(dir.peer_announces()[0].source_hash, hash);
+    }
+
+    #[test]
+    fn test_add_pn_announce() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0xC1; 16];
+        dir.add_pn_announce(hash, Some(b"PnData".to_vec()), 200.0, false);
+
+        assert_eq!(dir.pn_announces().len(), 1);
+        assert_eq!(dir.pn_announces()[0].kind, AnnounceKind::Pn);
+        assert_eq!(dir.pn_announces()[0].source_hash, hash);
+    }
+
+    #[test]
+    fn test_announce_stream_combines_all() {
+        let mut dir = NomadDirectory::new();
+        dir.add_node_announce([0xA1; 16], None, 300.0, false);
+        dir.add_peer_announce([0xB1; 16], None, 200.0, false);
+        dir.add_pn_announce([0xC1; 16], None, 100.0, false);
+
+        let stream = dir.announce_stream();
+        assert_eq!(stream.len(), 3);
+        assert_eq!(stream[0].kind, AnnounceKind::Node);
+        assert_eq!(stream[1].kind, AnnounceKind::Peer);
+        assert_eq!(stream[2].kind, AnnounceKind::Pn);
+    }
+
+    #[test]
+    fn test_per_type_truncation() {
+        let mut dir = NomadDirectory::new();
+        for i in 0..=(ANNOUNCE_STREAM_MAXLENGTH + 5) {
+            let mut hash = [0u8; 16];
+            hash[0..2].copy_from_slice(&(i as u16).to_le_bytes());
+            dir.add_peer_announce(hash, None, i as f64, false);
+        }
+        assert_eq!(dir.peer_announces().len(), ANNOUNCE_STREAM_MAXLENGTH);
+        assert!(dir.node_announces().is_empty());
+        assert!(dir.pn_announces().is_empty());
+    }
+
+    #[test]
+    fn test_compact_stream_dedup() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0xD1; 16];
+        dir.add_peer_announce(hash, Some(b"v1".to_vec()), 100.0, true);
+        dir.add_peer_announce(hash, Some(b"v2".to_vec()), 200.0, true);
+
+        assert_eq!(dir.peer_announces().len(), 1);
+        assert_eq!(
+            dir.peer_announces()[0].app_data.as_deref(),
+            Some(b"v2".as_slice())
+        );
+    }
+
+    #[test]
+    fn test_compact_only_within_same_type() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0xE1; 16];
+        dir.add_node_announce(hash, None, 100.0, true);
+        dir.add_peer_announce(hash, None, 200.0, true);
+
+        assert_eq!(dir.node_announces().len(), 1);
+        assert_eq!(dir.peer_announces().len(), 1);
+    }
+
+    #[test]
+    fn test_remove_announce_by_timestamp_found_in_node() {
+        let mut dir = NomadDirectory::new();
+        dir.add_node_announce([0xA1; 16], None, 42.0, false);
+        dir.add_peer_announce([0xB1; 16], None, 43.0, false);
+
+        assert!(dir.remove_announce_by_timestamp(42.0));
+        assert!(dir.node_announces().is_empty());
+        assert_eq!(dir.peer_announces().len(), 1);
+    }
+
+    #[test]
+    fn test_remove_announce_by_timestamp_found_in_peer() {
+        let mut dir = NomadDirectory::new();
+        dir.add_node_announce([0xA1; 16], None, 42.0, false);
+        dir.add_peer_announce([0xB1; 16], None, 43.0, false);
+
+        assert!(dir.remove_announce_by_timestamp(43.0));
+        assert!(dir.peer_announces().is_empty());
+        assert_eq!(dir.node_announces().len(), 1);
+    }
+
+    #[test]
+    fn test_remove_announce_by_timestamp_found_in_pn() {
+        let mut dir = NomadDirectory::new();
+        dir.add_pn_announce([0xC1; 16], None, 44.0, false);
+
+        assert!(dir.remove_announce_by_timestamp(44.0));
+        assert!(dir.pn_announces().is_empty());
+    }
+
+    #[test]
+    fn test_remove_announce_by_timestamp_not_found() {
+        let mut dir = NomadDirectory::new();
+        dir.add_node_announce([0xA1; 16], None, 42.0, false);
+
+        assert!(!dir.remove_announce_by_timestamp(99.0));
+        assert_eq!(dir.node_announces().len(), 1);
+    }
+
+    #[test]
+    fn test_announce_stream_ordering_nodes_first() {
+        let mut dir = NomadDirectory::new();
+        dir.add_pn_announce([0xC1; 16], None, 100.0, false);
+        dir.add_peer_announce([0xB1; 16], None, 200.0, false);
+        dir.add_node_announce([0xA1; 16], None, 300.0, false);
+
+        let stream = dir.announce_stream();
+        assert_eq!(stream[0].kind, AnnounceKind::Node);
+        assert_eq!(stream[1].kind, AnnounceKind::Peer);
+        assert_eq!(stream[2].kind, AnnounceKind::Pn);
     }
 }

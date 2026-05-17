@@ -1,5 +1,6 @@
 pub const DEFAULT_ANNOUNCE_INTERVAL_SECS: u64 = 600;
 pub const MAX_DIRECTORY_ENTRIES: usize = 256;
+pub const ANNOUNCE_STREAM_MAXLENGTH: usize = 256;
 
 /// Configuration for creating a [`NomadNode`](crate::NomadNode).
 pub struct NodeConfig {
@@ -29,6 +30,23 @@ pub struct DirectoryEntry {
     pub last_seen: f64,
 }
 
+/// The kind of announce in the stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnnounceKind {
+    Node,
+    Peer,
+    Pn,
+}
+
+/// An entry in the announce stream.
+#[derive(Debug, Clone)]
+pub struct AnnounceStreamEntry {
+    pub timestamp: f64,
+    pub source_hash: [u8; 16],
+    pub app_data: Option<Vec<u8>>,
+    pub kind: AnnounceKind,
+}
+
 /// Events emitted by [`NomadBrowser`](crate::NomadBrowser).
 #[derive(Debug)]
 pub enum BrowseEvent {
@@ -54,6 +72,11 @@ pub enum BrowseEvent {
         dest_hash: [u8; 16],
         link_id: [u8; 16],
         reason: Option<String>,
+    },
+    RrcLinkReceived {
+        hub_hash: [u8; 16],
+        dest_name: Option<String>,
+        room: Option<String>,
     },
 }
 
