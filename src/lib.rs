@@ -80,10 +80,14 @@ pub use micron_parser::{
     ParserTableAlign,
 };
 pub use node::{
-    base_path_from_paginated, build_paginated_page, paginate_path, split_into_chunks, FileCache,
-    FileEntry, NomadNode, PageCache,
+    base_path_from_paginated, build_paginated_page, check_page_access, paginate_path, scan_files,
+    scan_pages, split_into_chunks, AllowedList, FileCache, FileEntry, NodeStats, NomadNode,
+    PageAccessControl, PageCache, PeerSettings,
 };
-pub use node::{CHUNK_TARGET_BYTES, MAX_PAGES_PER_FILE, MAX_RESPONSE_BYTES};
+pub use node::{
+    CHUNK_TARGET_BYTES, DEFAULT_NOTALLOWED, IDENTITY_HASH_HEX_LEN, MAX_PAGES_PER_FILE,
+    MAX_RESPONSE_BYTES,
+};
 pub use rrc::{
     decode_envelope, encode_envelope, parse_rrc_url, HubLimits, HubStatus, RRCHubState, RRCManager,
     RRCMessage, RrcEvent, SENT_IDS_CAPACITY,

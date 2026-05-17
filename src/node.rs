@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use rns_core::destination::destination_hash;
@@ -478,6 +480,338 @@ impl NomadNode {
     }
 }
 
+pub const DEFAULT_NOTALLOWED: &[u8] =
+    b">Request Not Allowed\n\nYou are not authorised to carry out the request.\n";
+pub const IDENTITY_HASH_HEX_LEN: usize = 64;
+
+#[derive(Clone, Debug, Default)]
+pub struct AllowedList {
+    pub identities: HashSet<[u8; 32]>,
+}
+
+impl AllowedList {
+    pub fn from_bytes(data: &[u8]) -> Self {
+        let mut identities = HashSet::new();
+        for line in data.split(|&b| b == b'\n') {
+            let start = line
+                .iter()
+                .position(|&b| b != b' ' && b != b'\t' && b != b'\r')
+                .unwrap_or(line.len());
+            let line = &line[start..];
+            let end = line
+                .iter()
+                .rposition(|&b| b != b' ' && b != b'\t' && b != b'\r')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let line = &line[..end];
+            if line.len() != IDENTITY_HASH_HEX_LEN {
+                continue;
+            }
+            if let Ok(bytes) = hex::decode(line) {
+                if bytes.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    identities.insert(arr);
+                }
+            }
+        }
+        Self { identities }
+    }
+
+    pub fn from_file(path: &Path) -> std::io::Result<Self> {
+        let data = std::fs::read(path)?;
+        Ok(Self::from_bytes(&data))
+    }
+
+    pub fn is_allowed(&self, identity_hash: Option<&[u8; 32]>) -> bool {
+        match identity_hash {
+            Some(hash) => self.identities.contains(hash),
+            None => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PageAccessControl {
+    allowed: Option<AllowedList>,
+    executable_allowed: Option<PathBuf>,
+}
+
+impl PageAccessControl {
+    pub fn open() -> Self {
+        Self {
+            allowed: None,
+            executable_allowed: None,
+        }
+    }
+
+    pub fn restricted(allowed: AllowedList) -> Self {
+        Self {
+            allowed: Some(allowed),
+            executable_allowed: None,
+        }
+    }
+
+    pub fn restricted_executable(script_path: PathBuf) -> Self {
+        Self {
+            allowed: None,
+            executable_allowed: Some(script_path),
+        }
+    }
+
+    pub fn is_allowed(&self, identity_hash: Option<&[u8; 32]>) -> bool {
+        if let Some(ref list) = self.allowed {
+            return list.is_allowed(identity_hash);
+        }
+        if let Some(ref script) = self.executable_allowed {
+            if let Ok(output) = std::process::Command::new(script).output() {
+                let list = AllowedList::from_bytes(&output.stdout);
+                return list.is_allowed(identity_hash);
+            }
+            return false;
+        }
+        true
+    }
+}
+
+pub fn check_page_access(page_path: &Path, identity_hash: Option<&[u8; 32]>) -> bool {
+    let page_str = page_path.to_string_lossy();
+    let allowed_path = PathBuf::from(format!("{}.allowed", page_str));
+
+    if !allowed_path.exists() {
+        return true;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = allowed_path.metadata() {
+            let mode = metadata.permissions().mode();
+            if mode & 0o111 != 0 {
+                let acl = PageAccessControl::restricted_executable(allowed_path);
+                return acl.is_allowed(identity_hash);
+            }
+        }
+    }
+
+    match AllowedList::from_file(&allowed_path) {
+        Ok(list) => list.is_allowed(identity_hash),
+        Err(e) => {
+            warn!(
+                "check_page_access: failed to read {}: {e}",
+                allowed_path.display()
+            );
+            false
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct NodeStats {
+    page_requests: AtomicU64,
+    file_requests: AtomicU64,
+    peer_connections: AtomicU64,
+}
+
+impl NodeStats {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn increment_page_requests(&self) -> u64 {
+        self.page_requests.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn increment_file_requests(&self) -> u64 {
+        self.file_requests.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn increment_peer_connections(&self) -> u64 {
+        self.peer_connections.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn page_requests(&self) -> u64 {
+        self.page_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn file_requests(&self) -> u64 {
+        self.file_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn peer_connections(&self) -> u64 {
+        self.peer_connections.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerSettings {
+    pub display_name: String,
+    pub announce_interval_secs: u64,
+    pub last_announce: Option<f64>,
+    pub node_last_announce: Option<f64>,
+    pub node_connects: u64,
+    pub served_page_requests: u64,
+    pub served_file_requests: u64,
+}
+
+impl Default for PeerSettings {
+    fn default() -> Self {
+        Self {
+            display_name: "Anonymous Peer".to_string(),
+            announce_interval_secs: 43200,
+            last_announce: None,
+            node_last_announce: None,
+            node_connects: 0,
+            served_page_requests: 0,
+            served_file_requests: 0,
+        }
+    }
+}
+
+impl PeerSettings {
+    pub fn save_to_bytes(&self) -> Result<Vec<u8>, ciborium::ser::Error<std::io::Error>> {
+        let mut pairs = vec![
+            (
+                ciborium::value::Value::Text("display_name".to_string()),
+                ciborium::value::Value::Text(self.display_name.clone()),
+            ),
+            (
+                ciborium::value::Value::Text("announce_interval_secs".to_string()),
+                ciborium::value::Value::Integer(self.announce_interval_secs.into()),
+            ),
+            (
+                ciborium::value::Value::Text("node_connects".to_string()),
+                ciborium::value::Value::Integer(self.node_connects.into()),
+            ),
+            (
+                ciborium::value::Value::Text("served_page_requests".to_string()),
+                ciborium::value::Value::Integer(self.served_page_requests.into()),
+            ),
+            (
+                ciborium::value::Value::Text("served_file_requests".to_string()),
+                ciborium::value::Value::Integer(self.served_file_requests.into()),
+            ),
+        ];
+        if let Some(t) = self.last_announce {
+            pairs.push((
+                ciborium::value::Value::Text("last_announce".to_string()),
+                ciborium::value::Value::Float(t),
+            ));
+        }
+        if let Some(t) = self.node_last_announce {
+            pairs.push((
+                ciborium::value::Value::Text("node_last_announce".to_string()),
+                ciborium::value::Value::Float(t),
+            ));
+        }
+        let root = ciborium::value::Value::Map(pairs);
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&root, &mut buf)?;
+        Ok(buf)
+    }
+
+    pub fn load_from_bytes(data: &[u8]) -> Option<Self> {
+        let root: ciborium::value::Value = ciborium::de::from_reader(data).ok()?;
+        let pairs = match &root {
+            ciborium::value::Value::Map(p) => p,
+            _ => return None,
+        };
+        let get_str = |key: &str| -> Option<String> {
+            pairs
+                .iter()
+                .find(|(k, _)| matches!(k, ciborium::value::Value::Text(t) if t == key))
+                .and_then(|(_, v)| match v {
+                    ciborium::value::Value::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+        };
+        let get_u64 = |key: &str| -> Option<u64> {
+            pairs
+                .iter()
+                .find(|(k, _)| matches!(k, ciborium::value::Value::Text(t) if t == key))
+                .and_then(|(_, v)| match v {
+                    ciborium::value::Value::Integer(i) => Some((*i).try_into().ok()?),
+                    _ => None,
+                })
+        };
+        let get_f64 = |key: &str| -> Option<f64> {
+            pairs
+                .iter()
+                .find(|(k, _)| matches!(k, ciborium::value::Value::Text(t) if t == key))
+                .and_then(|(_, v)| match v {
+                    ciborium::value::Value::Float(f) => Some(*f),
+                    ciborium::value::Value::Integer(i) => {
+                        let v: i128 = (*i).into();
+                        Some(v as f64)
+                    }
+                    _ => None,
+                })
+        };
+        Some(Self {
+            display_name: get_str("display_name").unwrap_or_else(|| "Anonymous Peer".to_string()),
+            announce_interval_secs: get_u64("announce_interval_secs").unwrap_or(43200),
+            last_announce: get_f64("last_announce"),
+            node_last_announce: get_f64("node_last_announce"),
+            node_connects: get_u64("node_connects").unwrap_or(0),
+            served_page_requests: get_u64("served_page_requests").unwrap_or(0),
+            served_file_requests: get_u64("served_file_requests").unwrap_or(0),
+        })
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let tmp = path.with_extension("tmp");
+        let data = self.save_to_bytes().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("CBOR serialization: {e}"),
+            )
+        })?;
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&data)?;
+            f.flush()?;
+            let _ = f.sync_data();
+        }
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load(path: &Path) -> Option<Self> {
+        let data = std::fs::read(path).ok()?;
+        Self::load_from_bytes(&data)
+    }
+}
+
+pub fn scan_pages(pages_path: &Path) -> Vec<PathBuf> {
+    let mut pages = Vec::new();
+    if !pages_path.is_dir() {
+        return pages;
+    }
+    if let Ok(entries) = std::fs::read_dir(pages_path) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if name.ends_with(".allowed") {
+                    continue;
+                }
+                pages.push(path);
+            }
+        }
+    }
+    pages.sort();
+    pages
+}
+
+/// Scan the file-serving directory. Skips dotfiles and `.allowed` files
+/// (same filtering as pages — `.allowed` files are access-control metadata).
+pub fn scan_files(files_path: &Path) -> Vec<PathBuf> {
+    scan_pages(files_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,5 +933,115 @@ mod tests {
                 MAX_RESPONSE_BYTES
             );
         }
+    }
+
+    #[test]
+    fn test_allowed_list_from_bytes() {
+        let hash = [0xAA; 32];
+        let hex_hash = hex::encode(hash);
+        let data = format!("{}\n", hex_hash);
+        let list = AllowedList::from_bytes(data.as_bytes());
+        assert!(list.is_allowed(Some(&hash)));
+        assert!(!list.is_allowed(Some(&[0xBB; 32])));
+        assert!(!list.is_allowed(None));
+    }
+
+    #[test]
+    fn test_allowed_list_skips_invalid() {
+        let data = "invalid\n001122\n\naa\n";
+        let list = AllowedList::from_bytes(data.as_bytes());
+        assert!(list.identities.is_empty());
+    }
+
+    #[test]
+    fn test_allowed_list_multiple_entries() {
+        let h1 = [0xAA; 32];
+        let h2 = [0xBB; 32];
+        let data = format!("{}\n{}\n", hex::encode(h1), hex::encode(h2));
+        let list = AllowedList::from_bytes(data.as_bytes());
+        assert!(list.is_allowed(Some(&h1)));
+        assert!(list.is_allowed(Some(&h2)));
+        assert_eq!(list.identities.len(), 2);
+    }
+
+    #[test]
+    fn test_access_control_open() {
+        let acl = PageAccessControl::open();
+        assert!(acl.is_allowed(None));
+        assert!(acl.is_allowed(Some(&[0xAA; 32])));
+    }
+
+    #[test]
+    fn test_node_stats_atomic() {
+        let stats = NodeStats::new();
+        assert_eq!(stats.page_requests(), 0);
+        stats.increment_page_requests();
+        stats.increment_page_requests();
+        assert_eq!(stats.page_requests(), 2);
+        assert_eq!(stats.file_requests(), 0);
+        stats.increment_file_requests();
+        assert_eq!(stats.file_requests(), 1);
+    }
+
+    #[test]
+    fn test_peer_settings_roundtrip() {
+        let settings = PeerSettings {
+            display_name: "TestPeer".to_string(),
+            announce_interval_secs: 600,
+            last_announce: Some(12345.0),
+            node_last_announce: None,
+            node_connects: 42,
+            served_page_requests: 100,
+            served_file_requests: 50,
+        };
+        let bytes = settings.save_to_bytes().unwrap();
+        let loaded = PeerSettings::load_from_bytes(&bytes).unwrap();
+        assert_eq!(loaded.display_name, "TestPeer");
+        assert_eq!(loaded.announce_interval_secs, 600);
+        assert_eq!(loaded.last_announce, Some(12345.0));
+        assert_eq!(loaded.node_last_announce, None);
+        assert_eq!(loaded.node_connects, 42);
+        assert_eq!(loaded.served_page_requests, 100);
+        assert_eq!(loaded.served_file_requests, 50);
+    }
+
+    #[test]
+    fn test_peer_settings_save_load_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("peer_settings");
+        let settings = PeerSettings {
+            display_name: "FilePeer".to_string(),
+            served_page_requests: 999,
+            ..Default::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = PeerSettings::load(&path).unwrap();
+        assert_eq!(loaded.display_name, "FilePeer");
+        assert_eq!(loaded.served_page_requests, 999);
+    }
+
+    #[test]
+    fn test_scan_pages_skips_hidden_and_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("index.mu"), "page").unwrap();
+        std::fs::write(tmp.path().join("index.mu.allowed"), "abc").unwrap();
+        std::fs::write(tmp.path().join(".hidden"), "hidden").unwrap();
+        std::fs::write(tmp.path().join("other.mu"), "page2").unwrap();
+        let pages = scan_pages(tmp.path());
+        assert_eq!(pages.len(), 2);
+        let names: Vec<String> = pages
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert!(names.contains(&"index.mu".to_string()));
+        assert!(names.contains(&"other.mu".to_string()));
+        assert!(!names.contains(&"index.mu.allowed".to_string()));
+        assert!(!names.contains(&".hidden".to_string()));
+    }
+
+    #[test]
+    fn test_default_not_allowed_is_micron() {
+        let text = String::from_utf8_lossy(DEFAULT_NOTALLOWED);
+        assert!(text.starts_with(">Request Not Allowed"));
     }
 }
