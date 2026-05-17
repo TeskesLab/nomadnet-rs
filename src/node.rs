@@ -564,11 +564,27 @@ impl PageAccessControl {
             return list.is_allowed(identity_hash);
         }
         if let Some(ref script) = self.executable_allowed {
-            if let Ok(output) = std::process::Command::new(script).output() {
-                let list = AllowedList::from_bytes(&output.stdout);
-                return list.is_allowed(identity_hash);
+            match std::process::Command::new(script).output() {
+                Ok(output) if output.status.success() => {
+                    let list = AllowedList::from_bytes(&output.stdout);
+                    return list.is_allowed(identity_hash);
+                }
+                Ok(output) => {
+                    warn!(
+                        "PageAccessControl: script {} exited with {}",
+                        script.display(),
+                        output.status
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    warn!(
+                        "PageAccessControl: failed to execute {}: {e}",
+                        script.display()
+                    );
+                    return false;
+                }
             }
-            return false;
         }
         true
     }
@@ -578,8 +594,16 @@ pub fn check_page_access(page_path: &Path, identity_hash: Option<&[u8; 32]>) -> 
     let page_str = page_path.to_string_lossy();
     let allowed_path = PathBuf::from(format!("{}.allowed", page_str));
 
-    if !allowed_path.exists() {
-        return true;
+    match allowed_path.metadata() {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(e) => {
+            warn!(
+                "check_page_access: cannot stat {}: {e}",
+                allowed_path.display()
+            );
+            return false;
+        }
     }
 
     #[cfg(unix)]
@@ -759,21 +783,39 @@ impl PeerSettings {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let tmp = path.with_extension("tmp");
         let data = self.save_to_bytes().map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("CBOR serialization: {e}"),
             )
         })?;
+
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_name = format!(
+            ".peer_settings_{}_{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        );
+        let tmp_path = parent.join(&tmp_name);
+
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
+            let mut f = std::fs::File::create(&tmp_path)?;
             f.write_all(&data)?;
             f.flush()?;
             let _ = f.sync_data();
         }
-        std::fs::rename(&tmp, path)
+
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(path);
+        }
+
+        let result = std::fs::rename(&tmp_path, path);
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        result
     }
 
     pub fn load(path: &Path) -> Option<Self> {
