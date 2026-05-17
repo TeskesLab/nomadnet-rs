@@ -1,16 +1,18 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use rns_core::destination::destination_hash;
 use rns_net::AnnouncedIdentity;
 use tracing::debug;
 
 use crate::types::{
-    AnnounceKind, AnnounceStreamEntry, DirectoryEntry, ANNOUNCE_STREAM_MAXLENGTH,
-    MAX_DIRECTORY_ENTRIES,
+    AnnounceKind, AnnounceStreamEntry, DeliveryMethod, DirectoryEntry, PeerEntry, TrustLevel,
+    ANNOUNCE_STREAM_MAXLENGTH, MAX_DIRECTORY_ENTRIES,
 };
+use crate::util::{sanitize_name, strip_modifiers};
 
 pub struct NomadDirectory {
-    entries: Vec<DirectoryEntry>,
+    node_entries: Vec<DirectoryEntry>,
+    peer_entries: HashMap<[u8; 16], PeerEntry>,
     node_announces: VecDeque<AnnounceStreamEntry>,
     peer_announces: VecDeque<AnnounceStreamEntry>,
     pn_announces: VecDeque<AnnounceStreamEntry>,
@@ -41,7 +43,8 @@ fn remove_from_stream_by_timestamp(
 impl NomadDirectory {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
+            node_entries: Vec::new(),
+            peer_entries: HashMap::new(),
             node_announces: VecDeque::new(),
             peer_announces: VecDeque::new(),
             pn_announces: VecDeque::new(),
@@ -71,7 +74,7 @@ impl NomadDirectory {
         );
 
         if let Some(entry) = self
-            .entries
+            .node_entries
             .iter_mut()
             .find(|e| e.dest_hash == announced.dest_hash.0)
         {
@@ -79,7 +82,7 @@ impl NomadDirectory {
             entry.hops = announced.hops;
             entry.last_seen = announced.received_at;
         } else {
-            self.entries.push(DirectoryEntry {
+            self.node_entries.push(DirectoryEntry {
                 dest_hash: announced.dest_hash.0,
                 identity_hash: announced.identity_hash.0,
                 node_name,
@@ -87,10 +90,10 @@ impl NomadDirectory {
                 last_seen: announced.received_at,
             });
 
-            if self.entries.len() > MAX_DIRECTORY_ENTRIES {
-                self.entries
+            if self.node_entries.len() > MAX_DIRECTORY_ENTRIES {
+                self.node_entries
                     .sort_by(|a, b| b.last_seen.total_cmp(&a.last_seen));
-                self.entries.truncate(MAX_DIRECTORY_ENTRIES);
+                self.node_entries.truncate(MAX_DIRECTORY_ENTRIES);
             }
         }
 
@@ -208,25 +211,397 @@ impl NomadDirectory {
     }
 
     pub fn known_nodes(&self) -> &[DirectoryEntry] {
-        &self.entries
+        &self.node_entries
     }
 
     pub fn get_node(&self, dest_hash: &[u8; 16]) -> Option<&DirectoryEntry> {
-        self.entries.iter().find(|e| &e.dest_hash == dest_hash)
+        self.node_entries.iter().find(|e| &e.dest_hash == dest_hash)
     }
 
     pub fn get_node_by_identity(&self, identity_hash: &[u8; 16]) -> Option<&DirectoryEntry> {
-        self.entries
+        self.node_entries
             .iter()
             .find(|e| &e.identity_hash == identity_hash)
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.node_entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.node_entries.is_empty()
+    }
+
+    pub fn remember(&mut self, entry: PeerEntry) {
+        self.peer_entries.insert(entry.source_hash, entry);
+    }
+
+    pub fn forget(&mut self, source_hash: &[u8; 16]) -> bool {
+        self.peer_entries.remove(source_hash).is_some()
+    }
+
+    pub fn find(&self, source_hash: &[u8; 16]) -> Option<&PeerEntry> {
+        self.peer_entries.get(source_hash)
+    }
+
+    pub fn find_mut(&mut self, source_hash: &[u8; 16]) -> Option<&mut PeerEntry> {
+        self.peer_entries.get_mut(source_hash)
+    }
+
+    pub fn is_known(&self, source_hash: &[u8; 16]) -> bool {
+        self.peer_entries.contains_key(source_hash)
+    }
+
+    pub fn trust_level(
+        &self,
+        source_hash: &[u8; 16],
+        announced_display_name: Option<&str>,
+    ) -> TrustLevel {
+        match self.peer_entries.get(source_hash) {
+            Some(entry) => {
+                if let Some(name) = announced_display_name {
+                    if entry.trust_level != TrustLevel::Trusted {
+                        for e in self.peer_entries.values() {
+                            if e.display_name.as_deref() == Some(name)
+                                && e.source_hash != *source_hash
+                            {
+                                return TrustLevel::Warning;
+                            }
+                        }
+                    }
+                }
+                entry.trust_level
+            }
+            None => TrustLevel::Unknown,
+        }
+    }
+
+    pub fn display_name(&self, source_hash: &[u8; 16]) -> Option<String> {
+        self.peer_entries
+            .get(source_hash)
+            .and_then(|e| e.display_name.as_ref())
+            .and_then(|n| strip_modifiers(Some(n)))
+    }
+
+    pub fn simplest_display_str(&self, source_hash: &[u8; 16]) -> String {
+        let trust = self.trust_level(source_hash, None);
+        let hex_str = hex::encode(source_hash);
+
+        match self.peer_entries.get(source_hash) {
+            Some(entry) => {
+                let name = entry
+                    .display_name
+                    .as_deref()
+                    .and_then(|n| sanitize_name(Some(n)))
+                    .unwrap_or_else(|| hex_str.clone());
+
+                if matches!(trust, TrustLevel::Warning | TrustLevel::Untrusted) {
+                    format!("{} <{}>", name, hex_str)
+                } else {
+                    name
+                }
+            }
+            None => format!("<{}>", hex_str),
+        }
+    }
+
+    pub fn alleged_display_str(&self, source_hash: &[u8; 16]) -> Option<String> {
+        self.peer_entries
+            .get(source_hash)
+            .and_then(|e| e.display_name.as_ref())
+            .and_then(|n| strip_modifiers(Some(n)))
+    }
+
+    pub fn preferred_delivery(&self, source_hash: &[u8; 16]) -> DeliveryMethod {
+        self.peer_entries
+            .get(source_hash)
+            .map(|e| e.preferred_delivery)
+            .unwrap_or(DeliveryMethod::Direct)
+    }
+
+    pub fn should_identify_on_connect(&self, source_hash: &[u8; 16]) -> bool {
+        self.peer_entries
+            .get(source_hash)
+            .map(|e| e.identify_on_connect)
+            .unwrap_or(false)
+    }
+
+    pub fn set_identify_on_connect(&mut self, source_hash: &[u8; 16], state: bool) {
+        if let Some(entry) = self.peer_entries.get_mut(source_hash) {
+            entry.identify_on_connect = state;
+        }
+    }
+
+    pub fn sort_rank(&self, source_hash: &[u8; 16]) -> Option<i32> {
+        self.peer_entries.get(source_hash).and_then(|e| e.sort_rank)
+    }
+
+    pub fn known_peers(&self) -> Vec<&PeerEntry> {
+        let mut peers: Vec<&PeerEntry> = self.peer_entries.values().collect();
+        peers.sort_by(|a, b| {
+            let rank_a = a.sort_rank.unwrap_or(i32::MAX);
+            let rank_b = b.sort_rank.unwrap_or(i32::MAX);
+            rank_a
+                .cmp(&rank_b)
+                .then_with(|| {
+                    let trust_ord = |t: TrustLevel| match t {
+                        TrustLevel::Trusted => 0,
+                        TrustLevel::Unknown => 1,
+                        TrustLevel::Untrusted => 2,
+                        TrustLevel::Warning => 3,
+                    };
+                    trust_ord(a.trust_level).cmp(&trust_ord(b.trust_level))
+                })
+                .then_with(|| {
+                    a.display_name
+                        .as_deref()
+                        .unwrap_or("_")
+                        .cmp(b.display_name.as_deref().unwrap_or("_"))
+                })
+        });
+        peers
+    }
+
+    pub fn number_of_known_peers(&self, lookback_seconds: Option<f64>) -> usize {
+        let mut unique_hashes: Vec<[u8; 16]> = Vec::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let cutoff = lookback_seconds.map(|s| now - s);
+
+        for entry in self.announce_stream() {
+            if !unique_hashes.contains(&entry.source_hash) {
+                if let Some(c) = cutoff {
+                    if entry.timestamp < c {
+                        continue;
+                    }
+                }
+                unique_hashes.push(entry.source_hash);
+            }
+        }
+        unique_hashes.len()
+    }
+
+    pub fn save_to_bytes(&self) -> Vec<u8> {
+        use ciborium::value::Integer as CborInt;
+
+        let mut packed_entries = Vec::new();
+        for entry in self.peer_entries.values() {
+            packed_entries.push(ciborium::value::Value::Array(vec![
+                ciborium::value::Value::Bytes(entry.source_hash.to_vec()),
+                match &entry.display_name {
+                    Some(n) => ciborium::value::Value::Text(n.clone()),
+                    None => ciborium::value::Value::Null,
+                },
+                ciborium::value::Value::Integer(CborInt::from(entry.trust_level as u8)),
+                ciborium::value::Value::Bool(entry.hosts_node),
+                ciborium::value::Value::Integer(CborInt::from(entry.preferred_delivery as u8)),
+                ciborium::value::Value::Bool(entry.identify_on_connect),
+                match entry.sort_rank {
+                    Some(r) => ciborium::value::Value::Integer(CborInt::from(r)),
+                    None => ciborium::value::Value::Null,
+                },
+            ]));
+        }
+
+        let announce_stream: Vec<ciborium::value::Value> = self
+            .announce_stream()
+            .iter()
+            .map(|e| {
+                ciborium::value::Value::Array(vec![
+                    ciborium::value::Value::Float(e.timestamp),
+                    ciborium::value::Value::Bytes(e.source_hash.to_vec()),
+                    match &e.app_data {
+                        Some(d) => ciborium::value::Value::Bytes(d.clone()),
+                        None => ciborium::value::Value::Null,
+                    },
+                    ciborium::value::Value::Text(match e.kind {
+                        AnnounceKind::Node => "node".to_string(),
+                        AnnounceKind::Peer => "peer".to_string(),
+                        AnnounceKind::Pn => "pn".to_string(),
+                    }),
+                ])
+            })
+            .collect();
+
+        let directory = ciborium::value::Value::Map(vec![
+            (
+                ciborium::value::Value::Text("entry_list".to_string()),
+                ciborium::value::Value::Array(packed_entries),
+            ),
+            (
+                ciborium::value::Value::Text("announce_stream".to_string()),
+                ciborium::value::Value::Array(announce_stream),
+            ),
+        ]);
+
+        let mut buf = Vec::new();
+        let _ = ciborium::ser::into_writer(&directory, &mut buf);
+        buf
+    }
+
+    pub fn load_from_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+        let val: ciborium::value::Value =
+            ciborium::de::from_reader(data).map_err(|e| e.to_string())?;
+
+        let root_map = match &val {
+            ciborium::value::Value::Map(pairs) => pairs,
+            _ => return Err("expected map".to_string()),
+        };
+
+        let get_map_val = |pairs: &[(ciborium::value::Value, ciborium::value::Value)],
+                           key: &str|
+         -> Option<ciborium::value::Value> {
+            pairs
+                .iter()
+                .find(|(k, _)| matches!(k, ciborium::value::Value::Text(t) if t == key))
+                .map(|(_, v)| v.clone())
+        };
+
+        if let Some(ciborium::value::Value::Array(entries)) = get_map_val(root_map, "entry_list") {
+            for entry_val in entries {
+                if let ciborium::value::Value::Array(fields) = entry_val {
+                    if fields.len() < 3 {
+                        continue;
+                    }
+                    let source_hash = match &fields[0] {
+                        ciborium::value::Value::Bytes(b) => {
+                            let mut h = [0u8; 16];
+                            if b.len() != 16 {
+                                continue;
+                            }
+                            h.copy_from_slice(b);
+                            h
+                        }
+                        _ => continue,
+                    };
+                    let display_name = match &fields[1] {
+                        ciborium::value::Value::Text(t) => Some(t.clone()),
+                        _ => None,
+                    };
+                    let trust_level = match &fields[2] {
+                        ciborium::value::Value::Integer(i) => {
+                            let v: i128 = (*i).into();
+                            match v as u8 {
+                                0x00 => TrustLevel::Warning,
+                                0x01 => TrustLevel::Untrusted,
+                                0x02 => TrustLevel::Unknown,
+                                0xFF => TrustLevel::Trusted,
+                                _ => TrustLevel::Unknown,
+                            }
+                        }
+                        _ => TrustLevel::Unknown,
+                    };
+                    let hosts_node = fields
+                        .get(3)
+                        .and_then(|v| match v {
+                            ciborium::value::Value::Bool(b) => Some(*b),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    let preferred_delivery = fields
+                        .get(4)
+                        .and_then(|v| match v {
+                            ciborium::value::Value::Integer(i) => {
+                                let v: i128 = (*i).into();
+                                match v as u8 {
+                                    0x02 => Some(DeliveryMethod::Propagated),
+                                    _ => Some(DeliveryMethod::Direct),
+                                }
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(DeliveryMethod::Direct);
+                    let identify = fields
+                        .get(5)
+                        .and_then(|v| match v {
+                            ciborium::value::Value::Bool(b) => Some(*b),
+                            _ => None,
+                        })
+                        .unwrap_or(false);
+                    let sort_rank = fields.get(6).and_then(|v| match v {
+                        ciborium::value::Value::Integer(i) => {
+                            let v: i128 = (*i).into();
+                            Some(v as i32)
+                        }
+                        _ => None,
+                    });
+
+                    self.peer_entries.insert(
+                        source_hash,
+                        PeerEntry {
+                            source_hash,
+                            display_name,
+                            trust_level,
+                            hosts_node,
+                            preferred_delivery,
+                            identify_on_connect: identify,
+                            sort_rank,
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Some(ciborium::value::Value::Array(items)) = get_map_val(root_map, "announce_stream")
+        {
+            self.node_announces.clear();
+            self.peer_announces.clear();
+            self.pn_announces.clear();
+
+            for item in items {
+                if let ciborium::value::Value::Array(fields) = item {
+                    if fields.len() < 4 {
+                        continue;
+                    }
+                    let timestamp = match &fields[0] {
+                        ciborium::value::Value::Float(f) => *f,
+                        ciborium::value::Value::Integer(i) => {
+                            let v: i128 = (*i).into();
+                            v as f64
+                        }
+                        _ => continue,
+                    };
+                    let source_hash = match &fields[1] {
+                        ciborium::value::Value::Bytes(b) if b.len() == 16 => {
+                            let mut h = [0u8; 16];
+                            h.copy_from_slice(b);
+                            h
+                        }
+                        _ => continue,
+                    };
+                    let app_data = match &fields[2] {
+                        ciborium::value::Value::Bytes(b) => Some(b.clone()),
+                        _ => None,
+                    };
+                    let kind = match &fields[3] {
+                        ciborium::value::Value::Text(t) => match t.as_str() {
+                            "node" => AnnounceKind::Node,
+                            "peer" => AnnounceKind::Peer,
+                            "pn" => AnnounceKind::Pn,
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+
+                    let entry = AnnounceStreamEntry {
+                        timestamp,
+                        source_hash,
+                        app_data,
+                        kind,
+                    };
+
+                    match kind {
+                        AnnounceKind::Node => self.node_announces.push_back(entry),
+                        AnnounceKind::Peer => self.peer_announces.push_back(entry),
+                        AnnounceKind::Pn => self.pn_announces.push_back(entry),
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -550,5 +925,335 @@ mod tests {
         assert_eq!(stream[0].kind, AnnounceKind::Node);
         assert_eq!(stream[1].kind, AnnounceKind::Peer);
         assert_eq!(stream[2].kind, AnnounceKind::Pn);
+    }
+
+    #[test]
+    fn test_remember_and_find() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0x11; 16];
+        assert!(!dir.is_known(&hash));
+        assert!(dir.find(&hash).is_none());
+
+        dir.remember(PeerEntry {
+            source_hash: hash,
+            display_name: Some("Alice".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: true,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: Some(1),
+        });
+
+        assert!(dir.is_known(&hash));
+        let entry = dir.find(&hash).unwrap();
+        assert_eq!(entry.display_name.as_deref(), Some("Alice"));
+        assert_eq!(entry.trust_level, TrustLevel::Trusted);
+        assert!(entry.hosts_node);
+        assert_eq!(entry.sort_rank, Some(1));
+    }
+
+    #[test]
+    fn test_forget() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0x22; 16];
+        dir.remember(PeerEntry {
+            source_hash: hash,
+            display_name: None,
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+        assert!(dir.is_known(&hash));
+        assert!(dir.forget(&hash));
+        assert!(!dir.is_known(&hash));
+        assert!(!dir.forget(&hash));
+    }
+
+    #[test]
+    fn test_trust_level_default_unknown() {
+        let dir = NomadDirectory::new();
+        assert_eq!(dir.trust_level(&[0xFF; 16], None), TrustLevel::Unknown);
+    }
+
+    #[test]
+    fn test_trust_level_warning_on_name_collision() {
+        let mut dir = NomadDirectory::new();
+        let hash_a = [0x01; 16];
+        let hash_b = [0x02; 16];
+
+        dir.remember(PeerEntry {
+            source_hash: hash_a,
+            display_name: Some("Bob".to_string()),
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+        dir.remember(PeerEntry {
+            source_hash: hash_b,
+            display_name: None,
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+
+        assert_eq!(dir.trust_level(&hash_b, Some("Bob")), TrustLevel::Warning);
+        assert_eq!(dir.trust_level(&hash_b, Some("Carol")), TrustLevel::Unknown);
+        assert_eq!(dir.trust_level(&hash_a, Some("Bob")), TrustLevel::Unknown);
+    }
+
+    #[test]
+    fn test_trust_level_no_warning_for_trusted() {
+        let mut dir = NomadDirectory::new();
+        let hash_a = [0x01; 16];
+        let hash_b = [0x02; 16];
+
+        dir.remember(PeerEntry {
+            source_hash: hash_a,
+            display_name: Some("Trusted".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+
+        assert_eq!(
+            dir.trust_level(&hash_b, Some("Trusted")),
+            TrustLevel::Unknown
+        );
+    }
+
+    #[test]
+    fn test_display_name() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0x33; 16];
+        assert!(dir.display_name(&hash).is_none());
+
+        dir.remember(PeerEntry {
+            source_hash: hash,
+            display_name: Some("Hello World".to_string()),
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+
+        assert_eq!(dir.display_name(&hash), Some("Hello World".to_string()));
+    }
+
+    #[test]
+    fn test_simplest_display_str_known() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0x44; 16];
+        dir.remember(PeerEntry {
+            source_hash: hash,
+            display_name: Some("Alice".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+        assert_eq!(dir.simplest_display_str(&hash), "Alice");
+    }
+
+    #[test]
+    fn test_simplest_display_str_warning_appends_hex() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0x55; 16];
+        dir.remember(PeerEntry {
+            source_hash: hash,
+            display_name: Some("Evil".to_string()),
+            trust_level: TrustLevel::Warning,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+        let s = dir.simplest_display_str(&hash);
+        assert!(s.starts_with("Evil <"));
+        assert!(s.contains(&hex::encode(hash)));
+    }
+
+    #[test]
+    fn test_simplest_display_str_unknown_uses_hex() {
+        let dir = NomadDirectory::new();
+        let hash = [0x66; 16];
+        let s = dir.simplest_display_str(&hash);
+        assert_eq!(s, format!("<{}>", hex::encode(hash)));
+    }
+
+    #[test]
+    fn test_preferred_delivery_default() {
+        let dir = NomadDirectory::new();
+        assert_eq!(dir.preferred_delivery(&[0xFF; 16]), DeliveryMethod::Direct);
+
+        let mut dir2 = NomadDirectory::new();
+        let hash = [0x77; 16];
+        dir2.remember(PeerEntry {
+            source_hash: hash,
+            display_name: None,
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Propagated,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+        assert_eq!(dir2.preferred_delivery(&hash), DeliveryMethod::Propagated);
+    }
+
+    #[test]
+    fn test_identify_on_connect() {
+        let mut dir = NomadDirectory::new();
+        let hash = [0x88; 16];
+        assert!(!dir.should_identify_on_connect(&hash));
+
+        dir.remember(PeerEntry {
+            source_hash: hash,
+            display_name: None,
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: true,
+            sort_rank: None,
+        });
+        assert!(dir.should_identify_on_connect(&hash));
+
+        dir.set_identify_on_connect(&hash, false);
+        assert!(!dir.should_identify_on_connect(&hash));
+    }
+
+    #[test]
+    fn test_save_load_roundtrip() {
+        let mut dir = NomadDirectory::new();
+        dir.remember(PeerEntry {
+            source_hash: [0xAA; 16],
+            display_name: Some("Alice".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: true,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: Some(1),
+        });
+        dir.remember(PeerEntry {
+            source_hash: [0xBB; 16],
+            display_name: Some("Bob".to_string()),
+            trust_level: TrustLevel::Untrusted,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Propagated,
+            identify_on_connect: true,
+            sort_rank: None,
+        });
+
+        dir.add_node_announce([0xA1; 16], Some(b"NodeData".to_vec()), 100.0, false);
+        dir.add_peer_announce([0xB1; 16], None, 200.0, false);
+
+        let bytes = dir.save_to_bytes();
+
+        let mut dir2 = NomadDirectory::new();
+        dir2.load_from_bytes(&bytes).unwrap();
+
+        assert!(dir2.is_known(&[0xAA; 16]));
+        assert!(dir2.is_known(&[0xBB; 16]));
+
+        let alice = dir2.find(&[0xAA; 16]).unwrap();
+        assert_eq!(alice.display_name.as_deref(), Some("Alice"));
+        assert_eq!(alice.trust_level, TrustLevel::Trusted);
+        assert!(alice.hosts_node);
+        assert_eq!(alice.preferred_delivery, DeliveryMethod::Direct);
+        assert_eq!(alice.sort_rank, Some(1));
+
+        let bob = dir2.find(&[0xBB; 16]).unwrap();
+        assert_eq!(bob.display_name.as_deref(), Some("Bob"));
+        assert_eq!(bob.trust_level, TrustLevel::Untrusted);
+        assert!(!bob.hosts_node);
+        assert_eq!(bob.preferred_delivery, DeliveryMethod::Propagated);
+        assert!(bob.identify_on_connect);
+        assert!(bob.sort_rank.is_none());
+
+        assert_eq!(dir2.node_announces().len(), 1);
+        assert_eq!(dir2.peer_announces().len(), 1);
+        assert_eq!(dir2.node_announces()[0].source_hash, [0xA1; 16]);
+    }
+
+    #[test]
+    fn test_load_preserves_announce_kind() {
+        let mut dir = NomadDirectory::new();
+        dir.add_node_announce([0xA1; 16], None, 1.0, false);
+        dir.add_peer_announce([0xB1; 16], None, 2.0, false);
+        dir.add_pn_announce([0xC1; 16], None, 3.0, false);
+
+        let bytes = dir.save_to_bytes();
+
+        let mut dir2 = NomadDirectory::new();
+        dir2.load_from_bytes(&bytes).unwrap();
+
+        assert_eq!(dir2.node_announces().len(), 1);
+        assert_eq!(dir2.peer_announces().len(), 1);
+        assert_eq!(dir2.pn_announces().len(), 1);
+        assert_eq!(dir2.node_announces()[0].kind, AnnounceKind::Node);
+        assert_eq!(dir2.peer_announces()[0].kind, AnnounceKind::Peer);
+        assert_eq!(dir2.pn_announces()[0].kind, AnnounceKind::Pn);
+    }
+
+    #[test]
+    fn test_known_peers_sorted() {
+        let mut dir = NomadDirectory::new();
+        dir.remember(PeerEntry {
+            source_hash: [0x01; 16],
+            display_name: Some("Zebra".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+        dir.remember(PeerEntry {
+            source_hash: [0x02; 16],
+            display_name: Some("Alice".to_string()),
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+        });
+        dir.remember(PeerEntry {
+            source_hash: [0x03; 16],
+            display_name: Some("Bob".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: Some(0),
+        });
+
+        let peers = dir.known_peers();
+        assert_eq!(peers[0].display_name.as_deref(), Some("Bob"));
+        assert_eq!(peers[1].display_name.as_deref(), Some("Zebra"));
+        assert_eq!(peers[2].display_name.as_deref(), Some("Alice"));
+    }
+
+    #[test]
+    fn test_sort_rank_accessor() {
+        let mut dir = NomadDirectory::new();
+        assert!(dir.sort_rank(&[0xFF; 16]).is_none());
+
+        dir.remember(PeerEntry {
+            source_hash: [0x99; 16],
+            display_name: None,
+            trust_level: TrustLevel::Unknown,
+            hosts_node: false,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: Some(42),
+        });
+        assert_eq!(dir.sort_rank(&[0x99; 16]), Some(42));
     }
 }

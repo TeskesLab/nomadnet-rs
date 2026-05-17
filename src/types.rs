@@ -30,6 +30,34 @@ pub struct DirectoryEntry {
     pub last_seen: f64,
 }
 
+/// Trust level for a known peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TrustLevel {
+    Warning = 0x00,
+    Untrusted = 0x01,
+    #[default]
+    Unknown = 0x02,
+    Trusted = 0xFF,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DeliveryMethod {
+    #[default]
+    Direct = 0x01,
+    Propagated = 0x02,
+}
+
+/// A manually remembered peer in the directory.
+pub struct PeerEntry {
+    pub source_hash: [u8; 16],
+    pub display_name: Option<String>,
+    pub trust_level: TrustLevel,
+    pub hosts_node: bool,
+    pub preferred_delivery: DeliveryMethod,
+    pub identify_on_connect: bool,
+    pub sort_rank: Option<i32>,
+}
+
 /// The kind of announce in the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnnounceKind {

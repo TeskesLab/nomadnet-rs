@@ -83,7 +83,9 @@ pub use rrc::{
     decode_envelope, encode_envelope, parse_rrc_url, HubLimits, HubStatus, RRCHubState, RRCMessage,
     RrcEvent, SENT_IDS_CAPACITY,
 };
-pub use types::{AnnounceKind, AnnounceStreamEntry, DirectoryEntry};
+pub use types::{
+    AnnounceKind, AnnounceStreamEntry, DeliveryMethod, DirectoryEntry, PeerEntry, TrustLevel,
+};
 pub use types::{
     BrowseEvent, NodeConfig, NomadError, ANNOUNCE_STREAM_MAXLENGTH, MAX_DIRECTORY_ENTRIES,
 };
