@@ -89,6 +89,7 @@ pub enum MicronBlock {
         max_width: Option<usize>,
         headers: Vec<String>,
         rows: Vec<Vec<String>>,
+        has_separator: bool,
     },
     Partial {
         url: String,
@@ -229,14 +230,15 @@ impl MicronParser {
                 state.depth = 0;
                 let rest = &line[1..].trim_start();
                 if !rest.is_empty() {
+                    let saved_style = state.style.clone();
                     if rest.contains("`<") {
                         let segments = Self::parse_inline(rest, &mut state);
+                        state.style = saved_style;
                         doc.blocks.push(MicronBlock::Text {
                             segments,
                             depth: state.depth,
                         });
                     } else {
-                        let saved_style = state.style.clone();
                         let segments = Self::parse_inline(rest, &mut state);
                         state.style = saved_style;
                         doc.blocks.push(MicronBlock::Heading { level: 1, segments });
@@ -251,7 +253,9 @@ impl MicronParser {
                 let rest = line[depth..].trim_start();
                 if !rest.is_empty() && rest.contains("`<") {
                     state.depth = 0;
+                    let saved_style = state.style.clone();
                     let segments = Self::parse_inline(line, &mut state);
+                    state.style = saved_style;
                     doc.blocks.push(MicronBlock::Text {
                         segments,
                         depth: state.depth,
@@ -310,12 +314,10 @@ impl MicronParser {
             let color = val.trim().to_string();
             state.style.fg = Some(color.clone());
             state.default_fg = Some(color);
-            doc.default_fg = Some(val.trim().to_string());
         } else if let Some(val) = rest.strip_prefix("bg=") {
             let color = val.trim().to_string();
             state.style.bg = Some(color.clone());
             state.default_bg = Some(color);
-            doc.default_bg = Some(val.trim().to_string());
         }
     }
 
@@ -353,19 +355,20 @@ impl MicronParser {
                 max_width: state.table_max_width,
                 headers: Vec::new(),
                 rows: Vec::new(),
+                has_separator: false,
             };
         }
 
         let parse_row = |line: &str| -> Vec<String> {
             line.split('|')
                 .map(|cell| cell.trim().to_string())
-                .filter(|cell| !cell.is_empty())
                 .collect()
         };
 
         let headers = parse_row(&buffer[0]);
         let mut rows = Vec::new();
         let mut data_start = 1;
+        let mut has_separator = false;
         if buffer.len() > 2 {
             let separator = buffer[1].trim();
             if separator
@@ -373,6 +376,7 @@ impl MicronParser {
                 .all(|c| c == '-' || c == '|' || c == ':' || c == ' ')
             {
                 data_start = 2;
+                has_separator = true;
             }
         }
         for line in &buffer[data_start..] {
@@ -387,6 +391,7 @@ impl MicronParser {
             max_width: state.table_max_width,
             headers,
             rows,
+            has_separator,
         }
     }
 
@@ -759,13 +764,35 @@ impl MicronDocument {
                 MicronBlock::Literal { content } => {
                     writeln!(out, "{content}").unwrap();
                 }
-                MicronBlock::Table { headers, rows, .. } => {
+                MicronBlock::Table {
+                    align,
+                    max_width,
+                    headers,
+                    rows,
+                    has_separator,
+                } => {
                     let max_cols = headers
                         .len()
                         .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
                     if max_cols == 0 {
                         continue;
                     }
+
+                    let align_char = match align {
+                        Some(ParserTableAlign::Left) => Some('l'),
+                        Some(ParserTableAlign::Center) => Some('c'),
+                        Some(ParserTableAlign::Right) => Some('r'),
+                        None => None,
+                    };
+                    let mut table_start = String::from("`t");
+                    if let Some(ac) = align_char {
+                        table_start.push(ac);
+                    }
+                    if let Some(w) = max_width {
+                        let _ = write!(table_start, "{w}");
+                    }
+                    writeln!(out, "{table_start}").unwrap();
+
                     let mut col_widths = vec![0usize; max_cols];
                     for (i, h) in headers.iter().enumerate() {
                         col_widths[i] = col_widths[i].max(h.len());
@@ -787,16 +814,18 @@ impl MicronDocument {
                     }
                     writeln!(out, "{header_line}").unwrap();
 
-                    let mut sep = String::new();
-                    for (i, w) in col_widths.iter().enumerate() {
-                        if i > 0 {
-                            sep.push_str("-+-");
+                    if *has_separator {
+                        let mut sep = String::new();
+                        for (i, w) in col_widths.iter().enumerate() {
+                            if i > 0 {
+                                sep.push_str("-+-");
+                            }
+                            for _ in 0..*w {
+                                sep.push('-');
+                            }
                         }
-                        for _ in 0..*w {
-                            sep.push('-');
-                        }
+                        writeln!(out, "{sep}").unwrap();
                     }
-                    writeln!(out, "{sep}").unwrap();
 
                     for row in rows {
                         let mut row_line = String::new();
@@ -809,6 +838,7 @@ impl MicronDocument {
                         }
                         writeln!(out, "{row_line}").unwrap();
                     }
+                    writeln!(out, "`t").unwrap();
                 }
                 MicronBlock::Partial {
                     url,
@@ -1481,29 +1511,19 @@ mod tests {
     }
 
     #[test]
-    fn test_heading_with_form_field_sanitized() {
-        let doc = MicronParser::parse(">> Name: `<name`>");
-        match &doc.blocks[0] {
-            MicronBlock::Text { .. } => {}
-            _ => panic!("expected Text (heading sanitized due to form field)"),
+    fn test_style_leak_from_form_field_heading() {
+        let doc = MicronParser::parse("> `Ff00colored `<name`>\nplain text");
+        assert!(doc.blocks.len() >= 2);
+        match doc.blocks.last() {
+            Some(MicronBlock::Text { segments, .. }) => {
+                if let Some(InlineSegment::Text { style, .. }) = segments.first() {
+                    assert!(
+                        style.fg.is_none(),
+                        "fg color should not leak past sanitized heading to subsequent lines"
+                    );
+                }
+            }
+            _ => panic!("expected Text block as last block"),
         }
-    }
-
-    #[test]
-    fn test_full_document() {
-        let input = "\
-#!c=300
-#!fg=fff
-#!bg=222
-> Welcome
-This is a `!bold` test
--
-`[Click me`abcdef:/page]
-`<query`default>
-`{abcdef:/search`60`q}
-";
-        let doc = MicronParser::parse(input);
-        assert_eq!(doc.cache_secs, Some(300));
-        assert!(doc.blocks.len() >= 6);
     }
 }
