@@ -35,6 +35,7 @@ clap = { version = "4", features = ["derive"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 notify = { version = "8", optional = true }
 sha2 = "0.10.9"
+rmp-serde = "1"
 
 [features]
 default = []

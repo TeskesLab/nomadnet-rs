@@ -12,6 +12,81 @@ use tracing::{debug, info, warn};
 use crate::micron::MicronBuilder;
 use crate::types::{NodeConfig, NomadError};
 
+/// Parsed request data from a NomadNet page request.
+///
+/// In Python NomadNet, the browser sends form field values and URL variables
+/// as a msgpack-encoded dict with `field_*` and `var_*` string keys. This
+/// struct deserializes that data and provides typed access.
+#[derive(Clone, Debug, Default)]
+pub struct RequestData {
+    fields: HashMap<String, String>,
+    vars: HashMap<String, String>,
+}
+
+impl RequestData {
+    /// Parse request data from raw bytes (msgpack-encoded dict or empty).
+    ///
+    /// Returns an empty `RequestData` if the bytes are empty or cannot be
+    /// deserialized as a msgpack map.
+    pub fn from_bytes(data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
+        let map: HashMap<String, String> = match rmp_serde::from_slice(data) {
+            Ok(m) => m,
+            Err(_) => return Self::default(),
+        };
+        let mut fields = HashMap::new();
+        let mut vars = HashMap::new();
+        for (k, v) in map {
+            if let Some(name) = k.strip_prefix("field_") {
+                fields.insert(name.to_string(), v);
+            } else if let Some(name) = k.strip_prefix("var_") {
+                vars.insert(name.to_string(), v);
+            }
+        }
+        Self { fields, vars }
+    }
+
+    /// Get a form field value by name (without the `field_` prefix).
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields.get(name).map(|s| s.as_str())
+    }
+
+    /// Get a URL variable value by name (without the `var_` prefix).
+    pub fn var(&self, name: &str) -> Option<&str> {
+        self.vars.get(name).map(|s| s.as_str())
+    }
+
+    /// All form fields (`field_*` keys, without prefix).
+    pub fn fields(&self) -> &HashMap<String, String> {
+        &self.fields
+    }
+
+    /// All URL variables (`var_*` keys, without prefix).
+    pub fn vars(&self) -> &HashMap<String, String> {
+        &self.vars
+    }
+
+    /// Whether any field or var data was present.
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.vars.is_empty()
+    }
+
+    /// Convert to a flat HashMap with `field_*`/`var_*` prefixed keys
+    /// suitable for passing as environment variables to CGI scripts.
+    pub fn to_env_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        for (k, v) in &self.fields {
+            map.insert(format!("field_{k}"), v.clone());
+        }
+        for (k, v) in &self.vars {
+            map.insert(format!("var_{k}"), v.clone());
+        }
+        map
+    }
+}
+
 /// Metadata for a served file.
 #[derive(Clone, Debug)]
 pub struct FileEntry {
@@ -1085,5 +1160,55 @@ mod tests {
     fn test_default_not_allowed_is_micron() {
         let text = String::from_utf8_lossy(DEFAULT_NOTALLOWED);
         assert!(text.starts_with(">Request Not Allowed"));
+    }
+
+    #[test]
+    fn test_request_data_empty_bytes() {
+        let rd = RequestData::from_bytes(&[]);
+        assert!(rd.is_empty());
+        assert!(rd.fields().is_empty());
+        assert!(rd.vars().is_empty());
+    }
+
+    #[test]
+    fn test_request_data_invalid_bytes() {
+        let rd = RequestData::from_bytes(&[0xFF, 0xFE]);
+        assert!(rd.is_empty());
+    }
+
+    #[test]
+    fn test_request_data_parses_fields_and_vars() {
+        let mut map = HashMap::new();
+        map.insert("field_username".to_string(), "alice".to_string());
+        map.insert("field_password".to_string(), "secret".to_string());
+        map.insert("var_source".to_string(), "homepage".to_string());
+        map.insert("var_version".to_string(), "2".to_string());
+        map.insert("other_key".to_string(), "ignored".to_string());
+
+        let bytes = rmp_serde::to_vec(&map).unwrap();
+        let rd = RequestData::from_bytes(&bytes);
+
+        assert!(!rd.is_empty());
+        assert_eq!(rd.field("username"), Some("alice"));
+        assert_eq!(rd.field("password"), Some("secret"));
+        assert_eq!(rd.var("source"), Some("homepage"));
+        assert_eq!(rd.var("version"), Some("2"));
+        assert_eq!(rd.field("other_key"), None);
+        assert_eq!(rd.var("other_key"), None);
+    }
+
+    #[test]
+    fn test_request_data_to_env_map() {
+        let mut map = HashMap::new();
+        map.insert("field_name".to_string(), "bob".to_string());
+        map.insert("var_page".to_string(), "1".to_string());
+
+        let bytes = rmp_serde::to_vec(&map).unwrap();
+        let rd = RequestData::from_bytes(&bytes);
+        let env = rd.to_env_map();
+
+        assert_eq!(env.get("field_name"), Some(&"bob".to_string()));
+        assert_eq!(env.get("var_page"), Some(&"1".to_string()));
+        assert_eq!(env.len(), 2);
     }
 }

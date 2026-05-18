@@ -85,7 +85,7 @@ pub use micron_parser::{
 pub use node::{
     base_path_from_paginated, build_paginated_page, check_page_access, paginate_path, scan_files,
     scan_pages, split_into_chunks, AllowedList, FileCache, FileEntry, NodeStats, NomadNode,
-    PageAccessControl, PageCache, PeerSettings,
+    PageAccessControl, PageCache, PeerSettings, RequestData,
 };
 pub use node::{
     CHUNK_TARGET_BYTES, DEFAULT_NOTALLOWED, IDENTITY_HASH_HEX_LEN, MAX_PAGES_PER_FILE,
