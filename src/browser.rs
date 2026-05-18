@@ -698,10 +698,26 @@ impl NomadBrowser {
 
         let is_file = req_path.starts_with("/file/");
         let event = if is_file {
+            let (file_name, content) =
+                crate::node::decode_file_response(&data).unwrap_or_else(|| {
+                    let name = req_path.trim_start_matches("/file/").to_string();
+                    (name, data)
+                });
+            let safe_name = file_name
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file_name)
+                .to_string();
+            let file_name = if safe_name.is_empty() {
+                None
+            } else {
+                Some(safe_name)
+            };
             BrowseEvent::FileReceived {
                 dest_hash,
                 path: req_path,
-                content: data,
+                content,
+                file_name,
             }
         } else {
             let url = Self::current_url(&dest_hash, &req_path);
@@ -1275,9 +1291,161 @@ mod tests {
 
         let event = events.try_recv().expect("expected event");
         match event {
-            BrowseEvent::FileReceived { path, content, .. } => {
+            BrowseEvent::FileReceived {
+                path,
+                content,
+                file_name,
+                ..
+            } => {
                 assert_eq!(path, "/file/readme.txt");
                 assert_eq!(content, b"file content");
+                assert_eq!(file_name, Some("readme.txt".to_string()));
+            }
+            _ => panic!("expected FileReceived event, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn file_path_extracts_filename_from_encoded_response() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+        let link_id = LinkId([0x11; 16]);
+        let dest_hash = [0x22; 16];
+
+        browser
+            .link_to_dest
+            .lock()
+            .unwrap()
+            .insert(link_id.0, dest_hash);
+        browser
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                link_id.0,
+                HashMap::from([(
+                    [0x01; 16],
+                    PendingRequest {
+                        request_id: [0x01; 16],
+                        path: "/file/docs/readme.txt".to_string(),
+                        data: Vec::new(),
+                    },
+                )]),
+            );
+
+        let name = "report.pdf";
+        let file_bytes = b"pdf content";
+        use rns_core::msgpack::{self, Value};
+        let encoded = msgpack::pack(&Value::Array(vec![
+            Value::Str(name.to_string()),
+            Value::Bin(file_bytes.to_vec()),
+        ]));
+        browser.handle_response(link_id, [0x01; 16], encoded);
+
+        let event = events.try_recv().expect("expected event");
+        match event {
+            BrowseEvent::FileReceived {
+                path,
+                content,
+                file_name,
+                ..
+            } => {
+                assert_eq!(path, "/file/docs/readme.txt");
+                assert_eq!(content, b"pdf content");
+                assert_eq!(file_name, Some("report.pdf".to_string()));
+            }
+            _ => panic!("expected FileReceived event, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn file_path_nested_path_falls_back_to_basename() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+        let link_id = LinkId([0x11; 16]);
+        let dest_hash = [0x22; 16];
+
+        browser
+            .link_to_dest
+            .lock()
+            .unwrap()
+            .insert(link_id.0, dest_hash);
+        browser
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                link_id.0,
+                HashMap::from([(
+                    [0x01; 16],
+                    PendingRequest {
+                        request_id: [0x01; 16],
+                        path: "/file/docs/reports/readme.txt".to_string(),
+                        data: Vec::new(),
+                    },
+                )]),
+            );
+
+        browser.handle_response(link_id, [0x01; 16], b"raw bytes".to_vec());
+
+        let event = events.try_recv().expect("expected event");
+        match event {
+            BrowseEvent::FileReceived {
+                path,
+                content,
+                file_name,
+                ..
+            } => {
+                assert_eq!(path, "/file/docs/reports/readme.txt");
+                assert_eq!(content, b"raw bytes");
+                assert_eq!(file_name, Some("readme.txt".to_string()));
+            }
+            _ => panic!("expected FileReceived event, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn file_path_empty_filename_becomes_none() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+        let link_id = LinkId([0x11; 16]);
+        let dest_hash = [0x22; 16];
+
+        browser
+            .link_to_dest
+            .lock()
+            .unwrap()
+            .insert(link_id.0, dest_hash);
+        browser
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                link_id.0,
+                HashMap::from([(
+                    [0x01; 16],
+                    PendingRequest {
+                        request_id: [0x01; 16],
+                        path: "/file/".to_string(),
+                        data: Vec::new(),
+                    },
+                )]),
+            );
+
+        use rns_core::msgpack::{self, Value};
+        let encoded = msgpack::pack(&Value::Array(vec![
+            Value::Str(String::new()),
+            Value::Bin(b"data".to_vec()),
+        ]));
+        browser.handle_response(link_id, [0x01; 16], encoded);
+
+        let event = events.try_recv().expect("expected event");
+        match event {
+            BrowseEvent::FileReceived {
+                file_name, content, ..
+            } => {
+                assert_eq!(file_name, None);
+                assert_eq!(content, b"data");
             }
             _ => panic!("expected FileReceived event, got {event:?}"),
         }

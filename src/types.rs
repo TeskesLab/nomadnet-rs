@@ -87,6 +87,7 @@ pub enum BrowseEvent {
         dest_hash: [u8; 16],
         path: String,
         content: Vec<u8>,
+        file_name: Option<String>,
     },
     LinkEstablished {
         dest_hash: [u8; 16],

@@ -447,6 +447,12 @@ impl NomadNode {
         for fpath in file_paths {
             let fc = file_cache.clone();
             let fpath_owned = fpath.to_string();
+            let file_name_from_path = fpath
+                .trim_start_matches("/file/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
             node.register_request_handler(
                 fpath,
                 None,
@@ -463,7 +469,12 @@ impl NomadNode {
                                 entry.name,
                                 entry.content.len()
                             );
-                            Some(entry.content.clone())
+                            let name = if entry.name.is_empty() {
+                                file_name_from_path.clone()
+                            } else {
+                                entry.name.clone()
+                            };
+                            encode_file_response(&name, &entry.content)
                         }
                         None => {
                             warn!("NomadNode: file cache miss for {}", fpath_owned);
@@ -653,6 +664,49 @@ fn serve_page_inner(
             build_404_page(path, nomad_address)
         }
     })
+}
+
+/// Encode a file response as msgpack `[basename, content]` for the file handler.
+///
+/// **Limitation**: This is a Rust-only convention. Python NomadNet sends filename
+/// metadata separately via RNS Resource metadata, not inline in the response body.
+/// Full Python wire parity requires `rns-net` support for response metadata on the
+/// request handler path, which is not yet available. Until then, this encoding is
+/// only meaningful between Rust nodes/browsers.
+fn encode_file_response(file_name: &str, content: &[u8]) -> Option<Vec<u8>> {
+    use rns_core::msgpack::{self, Value};
+    let safe_name = file_name
+        .rsplit('/')
+        .next()
+        .unwrap_or(file_name)
+        .to_string();
+    let arr = Value::Array(vec![Value::Str(safe_name), Value::Bin(content.to_vec())]);
+    Some(msgpack::pack(&arr))
+}
+
+/// Decode a msgpack `[filename, content]` file response.
+///
+/// Returns `None` if the data is not a valid 2-element msgpack array.
+/// See [`encode_file_response`] for the limitation note on Python wire parity.
+pub(crate) fn decode_file_response(data: &[u8]) -> Option<(String, Vec<u8>)> {
+    use rns_core::msgpack::{self, Value};
+    let val = msgpack::unpack_exact(data).ok()?;
+    match val {
+        Value::Array(arr) if arr.len() == 2 => {
+            let name = match &arr[0] {
+                Value::Str(s) => s.clone(),
+                Value::Bin(b) => String::from_utf8_lossy(b).to_string(),
+                _ => return None,
+            };
+            let content = match &arr[1] {
+                Value::Bin(b) => b.clone(),
+                Value::Str(s) => s.as_bytes().to_vec(),
+                _ => return None,
+            };
+            Some((name, content))
+        }
+        _ => None,
+    }
 }
 
 fn run_cgi(
@@ -1541,5 +1595,43 @@ mod tests {
             let _ = handle.await;
         });
         assert!(panicked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_encode_decode_file_response_roundtrip() {
+        let encoded = encode_file_response("document.pdf", b"file content here").unwrap();
+        let (name, content) = decode_file_response(&encoded).unwrap();
+        assert_eq!(name, "document.pdf");
+        assert_eq!(content, b"file content here");
+    }
+
+    #[test]
+    fn test_decode_file_response_invalid_data_returns_none() {
+        assert!(decode_file_response(b"not msgpack at all").is_none());
+        assert!(decode_file_response(&[]).is_none());
+    }
+
+    #[test]
+    fn test_encode_file_response_with_empty_name() {
+        let encoded = encode_file_response("", b"data").unwrap();
+        let (name, content) = decode_file_response(&encoded).unwrap();
+        assert_eq!(name, "");
+        assert_eq!(content, b"data");
+    }
+
+    #[test]
+    fn test_encode_file_response_strips_path_to_basename() {
+        let encoded = encode_file_response("docs/reports/document.pdf", b"pdf").unwrap();
+        let (name, content) = decode_file_response(&encoded).unwrap();
+        assert_eq!(name, "document.pdf");
+        assert_eq!(content, b"pdf");
+    }
+
+    #[test]
+    fn test_encode_file_response_unicode_name() {
+        let encoded = encode_file_response("ドキュメント.pdf", b"data").unwrap();
+        let (name, content) = decode_file_response(&encoded).unwrap();
+        assert_eq!(name, "ドキュメント.pdf");
+        assert_eq!(content, b"data");
     }
 }
