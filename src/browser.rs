@@ -65,6 +65,7 @@ impl BrowseCache {
         }
         let _ = std::fs::create_dir_all(&self.cache_dir);
         let hash = Self::url_hash(url);
+        self.remove_entries_for_hash(&hash);
         let expires = Self::now_secs() + ttl_secs;
         let filename = format!("{hash}_{expires}");
         let path = self.cache_dir.join(&filename);
@@ -109,13 +110,17 @@ impl BrowseCache {
             return;
         }
         let hash = Self::url_hash(url);
+        self.remove_entries_for_hash(&hash);
+    }
+
+    fn remove_entries_for_hash(&self, hash: &str) {
         let dir = match std::fs::read_dir(&self.cache_dir) {
             Ok(d) => d,
             Err(_) => return,
         };
         for entry in dir.flatten() {
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with(&hash) {
+            if name.to_string_lossy().starts_with(hash) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -286,7 +291,7 @@ impl PartialManager {
                 partial_id,
             } = block
             {
-                let descriptor = format!("{url}`{refresh:?}`{fields:?}");
+                let descriptor = format!("{url}`{refresh:?}`{fields:?}`{partial_id:?}");
                 let mut hasher = Sha256::new();
                 hasher.update(descriptor.as_bytes());
                 let partial_hash = hex::encode(hasher.finalize());
@@ -548,7 +553,12 @@ impl NomadBrowser {
                     });
                 }
                 DEST_TYPE_RRC_HUB => {
-                    self.handle_rrc_link(target)?;
+                    let rrc_url = if target.starts_with("rrc://") {
+                        target.to_string()
+                    } else {
+                        format!("rrc://{target}")
+                    };
+                    self.handle_rrc_link(&rrc_url)?;
                     return Ok(LinkAction::RrcLink);
                 }
                 _ => return Err(format!("unknown destination type: {dest_type}")),
@@ -653,7 +663,7 @@ impl NomadBrowser {
             }
         };
 
-        let path = {
+        let (req_path, req_data) = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let queue = match pending.get_mut(&link_id.0) {
                 Some(q) => q,
@@ -666,25 +676,25 @@ impl NomadBrowser {
             if queue.is_empty() {
                 pending.remove(&link_id.0);
             }
-            req.path
+            (req.path, req.data)
         };
 
         debug!(
             "NomadBrowser: response received dest={} path={} size={}",
             hex::encode(dest_hash),
-            path,
+            req_path,
             data.len()
         );
 
-        let is_file = path.starts_with("/file/");
+        let is_file = req_path.starts_with("/file/");
         let event = if is_file {
             BrowseEvent::FileReceived {
                 dest_hash,
-                path,
+                path: req_path,
                 content: data,
             }
         } else {
-            let url = Self::current_url(&dest_hash, &path);
+            let url = Self::current_url(&dest_hash, &req_path);
             let cache_secs = self.extract_cache_secs(&data);
 
             {
@@ -692,11 +702,15 @@ impl NomadBrowser {
                 if history.should_write() {
                     history.push(HistoryEntry {
                         dest_hash,
-                        path: path.clone(),
-                        request_data: None,
+                        path: req_path.clone(),
+                        request_data: if req_data.is_empty() {
+                            None
+                        } else {
+                            Some(req_data.clone())
+                        },
                     });
-                    history.reset_guard();
                 }
+                history.reset_guard();
             }
 
             if cache_secs > 0 {
@@ -706,7 +720,7 @@ impl NomadBrowser {
 
             BrowseEvent::PageReceived {
                 dest_hash,
-                path,
+                path: req_path,
                 content: data,
             }
         };
@@ -1825,5 +1839,122 @@ mod tests {
         browser.cache().put("test:/page/index.mu", b"cached", 3600);
         let data = browser.cache().get("test:/page/index.mu").unwrap();
         assert_eq!(data, b"cached");
+    }
+
+    #[test]
+    fn history_guard_resets_after_response() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+        let link_id = LinkId([0x11; 16]);
+        let dest_hash = [0x22; 16];
+
+        browser
+            .link_to_dest
+            .lock()
+            .unwrap()
+            .insert(link_id.0, dest_hash);
+        browser
+            .pending
+            .lock()
+            .unwrap()
+            .entry(link_id.0)
+            .or_default()
+            .push_back(PendingRequest {
+                path: "/page/first.mu".to_string(),
+                data: Vec::new(),
+            });
+
+        browser
+            .history
+            .lock()
+            .unwrap()
+            .set_guard(HistoryGuard::Back);
+        assert!(!browser.history.lock().unwrap().should_write());
+
+        browser.handle_response(link_id, [0u8; 16], b"content".to_vec());
+
+        drain_events(&mut events);
+
+        assert!(browser.history.lock().unwrap().should_write());
+
+        browser
+            .pending
+            .lock()
+            .unwrap()
+            .entry(link_id.0)
+            .or_default()
+            .push_back(PendingRequest {
+                path: "/page/second.mu".to_string(),
+                data: vec![1, 2, 3],
+            });
+        browser.handle_response(link_id, [0u8; 16], b"content2".to_vec());
+
+        drain_events(&mut events);
+
+        let mut history = browser.history.lock().unwrap();
+        assert_eq!(history.len(), 1);
+        let entry = history.back().unwrap();
+        assert_eq!(entry.path, "/page/second.mu");
+        assert_eq!(entry.request_data, Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn browse_cache_put_removes_older_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BrowseCache::new(tmp.path().to_path_buf());
+
+        cache.put("test:/page/index.mu", b"v1", 3600);
+        cache.put("test:/page/index.mu", b"v2", 3600);
+
+        let data = cache.get("test:/page/index.mu").unwrap();
+        assert_eq!(data, b"v2");
+
+        let count = std::fs::read_dir(tmp.path()).unwrap().count();
+        assert_eq!(count, 1, "should have exactly one cache file");
+    }
+
+    #[test]
+    fn handle_link_rrc_shorthand_constructs_url() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+
+        let action = browser
+            .handle_link("rrc@aabbccddeeff00112233445566778899/general")
+            .unwrap();
+        assert!(matches!(action, LinkAction::RrcLink));
+
+        let event = events.try_recv().expect("expected event");
+        assert!(matches!(event, BrowseEvent::RrcLinkReceived { .. }));
+    }
+
+    #[test]
+    fn partial_hash_includes_id() {
+        let mut mgr = PartialManager::new();
+
+        let blocks = vec![
+            crate::micron_parser::MicronBlock::Partial {
+                url: "test:/page/sub.mu".to_string(),
+                refresh: Some(5.0),
+                fields: None,
+                partial_id: Some("p1".to_string()),
+            },
+            crate::micron_parser::MicronBlock::Partial {
+                url: "test:/page/sub.mu".to_string(),
+                refresh: Some(5.0),
+                fields: None,
+                partial_id: Some("p2".to_string()),
+            },
+        ];
+
+        mgr.register_from_blocks(&blocks);
+        assert_eq!(
+            mgr.len(),
+            2,
+            "distinct partial_ids should produce distinct entries"
+        );
+    }
+
+    fn drain_events(events: &mut Receiver<BrowseEvent>) {
+        while events.try_recv().is_ok() {}
     }
 }
