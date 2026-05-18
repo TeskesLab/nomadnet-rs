@@ -321,6 +321,7 @@ pub struct NomadNode {
     page_cache: PageCache,
     file_cache: FileCache,
     pages_dir: Option<PathBuf>,
+    on_announce: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl NomadNode {
@@ -492,7 +493,12 @@ impl NomadNode {
             page_cache,
             file_cache,
             pages_dir,
+            on_announce: None,
         })
+    }
+
+    pub fn set_on_announce(&mut self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.on_announce = cb;
     }
 
     pub fn dest_hash(&self) -> &[u8; 16] {
@@ -530,6 +536,7 @@ impl NomadNode {
         let node_name = self.node_name.clone();
         let dest_hash = self.dest_hash;
         let interval_secs = self.announce_interval_secs;
+        let on_announce = self.on_announce.clone();
 
         tokio::spawn(async move {
             let initial_delay = tokio::time::Duration::from_secs(2);
@@ -550,6 +557,9 @@ impl NomadNode {
                             hex::encode(dest_hash),
                             node_name
                         );
+                        if let Some(ref cb) = on_announce {
+                            cb();
+                        }
                     }
                     Err(e) => {
                         warn!("NomadNode announce failed: {:?}", e);
@@ -1476,5 +1486,31 @@ mod tests {
             let text = String::from_utf8_lossy(&output.stdout);
             assert!(text.contains("Hello world"), "got: {text}");
         }
+    }
+
+    #[test]
+    fn test_set_on_announce_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        let cb: Option<Arc<dyn Fn() + Send + Sync>> = Some(Arc::new(move || {
+            counter_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+        let mut node = NomadNode {
+            dest_hash: [0u8; 16],
+            identity_hash: [0u8; 16],
+            identity_prv: [0u8; 64],
+            node_name: "test".to_string(),
+            announce_interval_secs: 600,
+            page_cache: PageCache::new(),
+            file_cache: FileCache::new(),
+            pages_dir: None,
+            on_announce: None,
+        };
+        assert!(node.on_announce.is_none());
+        node.set_on_announce(cb);
+        assert!(node.on_announce.is_some());
+        (node.on_announce.as_ref().unwrap())();
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 }
