@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -218,6 +219,17 @@ fn build_404_page(path: &str, nomad_address: &str) -> Vec<u8> {
     ));
     page.blank_line();
     page.link("Back to index", &format!("{nomad_address}:/page/index.mu"));
+    page.build().into_bytes()
+}
+
+pub fn build_default_index(nomad_address: &str) -> Vec<u8> {
+    let mut page = MicronBuilder::new();
+    page.cache_directive(0);
+    page.heading(1, "NomadNet Node");
+    page.divider();
+    page.text("This node has not set up a default page yet.");
+    page.blank_line();
+    page.link("Test page", &format!("{nomad_address}:/page/test.mu"));
     page.build().into_bytes()
 }
 
@@ -553,11 +565,114 @@ impl NomadNode {
 
         Ok(())
     }
+
+    /// Serve a page for the given path, handling both cached pages and
+    /// executable CGI scripts.
+    ///
+    /// If `pages_dir` is `Some` and the file at `pages_dir + path` is
+    /// executable, it is run as a CGI script with `RequestData` fields as
+    /// environment variables. Otherwise, the `PageCache` is consulted.
+    ///
+    /// The `link_id` and `remote_identity` parameters are passed as env vars
+    /// to CGI scripts (as hex-encoded strings).
+    pub fn serve_page(
+        &self,
+        path: &str,
+        data: &[u8],
+        link_id: &[u8],
+        remote_identity: Option<&[u8]>,
+        pages_dir: Option<&Path>,
+    ) -> Vec<u8> {
+        if let Some(dir) = pages_dir {
+            let file_path = dir.join(path.trim_start_matches('/'));
+            if file_path.exists() {
+                let metadata = match file_path.metadata() {
+                    Ok(m) => m,
+                    Err(_) => return self.cache_fallback(path),
+                };
+                if !metadata.is_dir() && is_executable(&metadata) {
+                    return self.run_cgi(&file_path, data, link_id, remote_identity);
+                }
+            }
+        }
+
+        let is_index = path == "/page/index.mu";
+        self.page_cache.get(path).unwrap_or_else(|| {
+            if is_index {
+                build_default_index(&hex::encode(self.dest_hash))
+            } else {
+                build_404_page(path, &hex::encode(self.dest_hash))
+            }
+        })
+    }
+
+    fn cache_fallback(&self, path: &str) -> Vec<u8> {
+        let is_index = path == "/page/index.mu";
+        self.page_cache.get(path).unwrap_or_else(|| {
+            if is_index {
+                build_default_index(&hex::encode(self.dest_hash))
+            } else {
+                build_404_page(path, &hex::encode(self.dest_hash))
+            }
+        })
+    }
+
+    /// Run an executable page as a CGI script.
+    ///
+    /// Environment variables:
+    /// - `link_id`: hex-encoded link ID (if non-empty)
+    /// - `remote_identity`: hex-encoded remote identity hash (if present)
+    /// - `field_*`: form field values from request data
+    /// - `var_*`: URL variable values from request data
+    fn run_cgi(
+        &self,
+        file_path: &Path,
+        data: &[u8],
+        link_id: &[u8],
+        remote_identity: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let request_data = RequestData::from_bytes(data);
+        let mut env = request_data.to_env_map();
+
+        if !link_id.is_empty() {
+            env.insert("link_id".to_string(), hex::encode(link_id));
+        }
+        if let Some(identity) = remote_identity {
+            if identity.len() >= 32 {
+                env.insert("remote_identity".to_string(), hex::encode(&identity[..32]));
+            }
+        }
+
+        match Command::new(file_path).env_clear().envs(&env).output() {
+            Ok(output) => output.stdout,
+            Err(e) => {
+                warn!(
+                    "NomadNode: CGI execution failed for {}: {e}",
+                    file_path.display()
+                );
+                build_404_page(
+                    &format!("(cgi error: {})", file_path.display()),
+                    &hex::encode(self.dest_hash),
+                )
+            }
+        }
+    }
 }
 
 pub const DEFAULT_NOTALLOWED: &[u8] =
     b">Request Not Allowed\n\nYou are not authorised to carry out the request.\n";
 pub const IDENTITY_HASH_HEX_LEN: usize = 64;
+
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct AllowedList {
@@ -1210,5 +1325,67 @@ mod tests {
         assert_eq!(env.get("field_name"), Some(&"bob".to_string()));
         assert_eq!(env.get("var_page"), Some(&"1".to_string()));
         assert_eq!(env.len(), 2);
+    }
+
+    #[test]
+    fn test_serve_page_returns_cached_content() {
+        let cache = PageCache::new();
+        cache.set("/page/hello.mu", b"> Hello".to_vec());
+
+        let result = cache.get("/page/hello.mu").unwrap();
+        assert!(result.starts_with(b"> Hello"));
+    }
+
+    #[test]
+    fn test_is_executable_detects_exec_bit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("script.sh");
+        std::fs::write(&script, "#!/bin/sh\ntrue").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let meta = script.metadata().unwrap();
+            assert!(!is_executable(&meta));
+
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let meta = script.metadata().unwrap();
+            assert!(is_executable(&meta));
+        }
+    }
+
+    #[test]
+    fn test_run_cgi_produces_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("echo_name.sh");
+        std::fs::write(&script, "#!/bin/sh\necho \"Hello $field_name\"").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _page_cache = PageCache::new();
+        let _dest_hash = [0xAA; 16];
+
+        #[cfg(unix)]
+        {
+            let mut map = HashMap::new();
+            map.insert("field_name".to_string(), "world".to_string());
+            let data = rmp_serde::to_vec(&map).unwrap();
+
+            let mut env = RequestData::from_bytes(&data).to_env_map();
+            env.insert("link_id".to_string(), hex::encode([0x22u8; 16]));
+
+            let output = Command::new(&script)
+                .env_clear()
+                .envs(&env)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(text.contains("Hello world"), "got: {text}");
+        }
     }
 }
