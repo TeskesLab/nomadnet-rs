@@ -69,6 +69,7 @@ pub mod micron;
 pub mod micron_parser;
 pub mod node;
 pub mod rrc;
+pub mod rrc_worker;
 pub mod types;
 pub mod util;
 
@@ -95,6 +96,7 @@ pub use rrc::{
     decode_envelope, encode_envelope, parse_rrc_url, HubLimits, HubStatus, RRCHubState, RRCManager,
     RRCMessage, RrcEvent, SENT_IDS_CAPACITY,
 };
+pub use rrc_worker::{ResourceExpectation, RrcWorker, WorkerCommand};
 pub use types::{
     AnnounceKind, AnnounceStreamEntry, DeliveryMethod, DirectoryEntry, PeerEntry, TrustLevel,
 };

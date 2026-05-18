@@ -102,54 +102,54 @@ fn msg_id() -> [u8; 8] {
     buf
 }
 
-fn get_int(v: &Value) -> Option<i128> {
+pub(crate) fn get_int(v: &Value) -> Option<i128> {
     match v {
         Value::Integer(i) => Some((*i).into()),
         _ => None,
     }
 }
 
-fn get_u64(v: &Value) -> Option<u64> {
+pub(crate) fn get_u64(v: &Value) -> Option<u64> {
     get_int(v).and_then(|i| i.try_into().ok())
 }
 
-fn get_str(v: &Value) -> Option<&str> {
+pub(crate) fn get_str(v: &Value) -> Option<&str> {
     match v {
         Value::Text(s) => Some(s),
         _ => None,
     }
 }
 
-fn get_bytes(v: &Value) -> Option<&[u8]> {
+pub(crate) fn get_bytes(v: &Value) -> Option<&[u8]> {
     match v {
         Value::Bytes(b) => Some(b),
         _ => None,
     }
 }
 
-fn get_map(v: &Value) -> Option<&Vec<(Value, Value)>> {
+pub(crate) fn get_map(v: &Value) -> Option<&Vec<(Value, Value)>> {
     match v {
         Value::Map(pairs) => Some(pairs),
         _ => None,
     }
 }
 
-fn map_get(pairs: &[(Value, Value)], key: u64) -> Option<&Value> {
+pub(crate) fn map_get(pairs: &[(Value, Value)], key: u64) -> Option<&Value> {
     pairs
         .iter()
         .find(|(k, _)| get_u64(k) == Some(key))
         .map(|(_, v)| v)
 }
 
-fn map_get_str(pairs: &[(Value, Value)], key: u64) -> Option<&str> {
+pub(crate) fn map_get_str(pairs: &[(Value, Value)], key: u64) -> Option<&str> {
     map_get(pairs, key).and_then(get_str)
 }
 
-fn map_get_bytes(pairs: &[(Value, Value)], key: u64) -> Option<&[u8]> {
+pub(crate) fn map_get_bytes(pairs: &[(Value, Value)], key: u64) -> Option<&[u8]> {
     map_get(pairs, key).and_then(get_bytes)
 }
 
-fn map_get_map(pairs: &[(Value, Value)], key: u64) -> Option<&Vec<(Value, Value)>> {
+pub(crate) fn map_get_map(pairs: &[(Value, Value)], key: u64) -> Option<&Vec<(Value, Value)>> {
     map_get(pairs, key).and_then(get_map)
 }
 
@@ -281,6 +281,13 @@ pub enum RrcEvent {
     PongRequired {
         hub_hash: Vec<u8>,
         payload: Vec<u8>,
+    },
+    ResourceAnnounced {
+        hub_hash: Vec<u8>,
+        resource_id: Vec<u8>,
+        kind: String,
+        size: u64,
+        sha256: Option<Vec<u8>>,
     },
 }
 
@@ -556,7 +563,7 @@ impl RRCHubState {
         }
     }
 
-    fn record_notice(&mut self, msg: RRCMessage) {
+    pub(crate) fn record_notice(&mut self, msg: RRCMessage) {
         let cap = self.per_room_cap();
         self.notices.push(msg.clone());
         if self.notices.len() > 200 {
@@ -921,13 +928,27 @@ impl RRCHubState {
             }
             T_RESOURCE_ENVELOPE => {
                 if let Some(body_pairs) = map_get_map(pairs, K_BODY) {
-                    let _rid = map_get_bytes(body_pairs, B_RES_ID);
-                    let _kind = map_get_str(body_pairs, B_RES_KIND);
-                    debug!(
-                        "RRC: resource envelope from {}: kind={:?}",
-                        hex::encode(&self.hub_hash),
-                        _kind
-                    );
+                    let rid = map_get_bytes(body_pairs, B_RES_ID).map(|b| b.to_vec());
+                    let kind = map_get_str(body_pairs, B_RES_KIND);
+                    let size = map_get(body_pairs, B_RES_SIZE).and_then(get_u64);
+                    let sha256 = map_get_bytes(body_pairs, B_RES_SHA256).map(|b| b.to_vec());
+
+                    if let (Some(rid), Some(kind)) = (rid, kind) {
+                        let size = size.unwrap_or(0);
+                        debug!(
+                            "RRC: resource envelope from {}: kind={} size={}",
+                            hex::encode(&self.hub_hash),
+                            kind,
+                            size
+                        );
+                        events.push(RrcEvent::ResourceAnnounced {
+                            hub_hash: self.hub_hash.clone(),
+                            resource_id: rid,
+                            kind: kind.to_string(),
+                            size,
+                            sha256,
+                        });
+                    }
                 }
             }
             _ => {
