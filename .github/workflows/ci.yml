@@ -34,11 +34,7 @@ jobs:
         run: cargo clippy --all-targets --features serve -- -D warnings
 
       - name: Checkout Python NomadNet for interop fixtures
-        uses: actions/checkout@v4
-        with:
-          repository: markqvist/NomadNet
-          path: _nomadnet_python
-          ref: master
+        run: git clone --depth 1 https://github.com/markqvist/NomadNet.git _nomadnet_python
 
       - name: Regenerate interop fixtures
         run: python3 tests/integration/generate_fixtures.py --nomadnet-dir _nomadnet_python
