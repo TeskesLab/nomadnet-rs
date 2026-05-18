@@ -5,13 +5,11 @@ use rns_core::constants::CONTEXT_NONE;
 use rns_net::{DestHash, RnsNode};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio::time::{timeout, Duration, Instant};
 use tracing::{debug, info, warn};
 
-use crate::rrc::{
-    encode_envelope, make_envelope, RRCManager, RrcEvent, DEFAULT_DEST_NAME, RES_KIND_MOTD,
-    RES_KIND_NOTICE, T_PONG,
-};
+use crate::rrc::{RRCManager, RrcEvent, DEFAULT_DEST_NAME, RES_KIND_MOTD, RES_KIND_NOTICE};
 
 const PATH_REQUEST_TIMEOUT_SECS: f64 = 5.0;
 const IDENTITY_RECALL_TIMEOUT_SECS: f64 = 20.0;
@@ -27,6 +25,7 @@ pub struct ResourceExpectation {
     pub size: u64,
     pub sha256: Option<Vec<u8>>,
     pub encoding: Option<String>,
+    pub room: Option<String>,
     pub hub_hash: Vec<u8>,
     pub expires: Instant,
 }
@@ -119,6 +118,14 @@ pub enum WorkerCommand {
     ResourceFailed {
         link_id: [u8; 16],
     },
+    ConnectFailed {
+        hub_hash: Vec<u8>,
+        reason: String,
+    },
+    HelloTimeout {
+        link_id: [u8; 16],
+        hub_hash: Vec<u8>,
+    },
     Shutdown,
 }
 
@@ -126,10 +133,12 @@ struct WorkerState {
     manager: RRCManager,
     node: Arc<RnsNode>,
     identity_prv: [u8; 64],
-    identity_hash: [u8; 16],
+    _identity_hash: [u8; 16],
     hub_links: HashMap<[u8; 16], HubLink>,
     link_to_hub: HashMap<[u8; 16], Vec<u8>>,
+    hub_tasks: HashMap<Vec<u8>, JoinHandle<()>>,
     shutting_down: bool,
+    tx: mpsc::UnboundedSender<WorkerCommand>,
 }
 
 pub struct RrcWorker {
@@ -149,10 +158,12 @@ impl RrcWorker {
             manager,
             node,
             identity_prv,
-            identity_hash,
+            _identity_hash: identity_hash,
             hub_links: HashMap::new(),
             link_to_hub: HashMap::new(),
+            hub_tasks: HashMap::new(),
             shutting_down: false,
+            tx: tx.clone(),
         };
 
         let worker = Self { tx };
@@ -234,6 +245,9 @@ async fn run_worker(mut state: WorkerState, mut rx: mpsc::UnboundedReceiver<Work
         handle_command(&mut state, cmd).await;
     }
 
+    for (_, handle) in state.hub_tasks.drain() {
+        handle.abort();
+    }
     state.manager.shutdown();
     info!("RrcWorker: shut down");
 }
@@ -285,8 +299,17 @@ async fn handle_command(state: &mut WorkerState, cmd: WorkerCommand) {
         WorkerCommand::ResourceFailed { link_id } => {
             handle_resource_failed(state, link_id);
         }
+        WorkerCommand::ConnectFailed { hub_hash, reason } => {
+            handle_connect_failed(state, &hub_hash, &reason);
+        }
+        WorkerCommand::HelloTimeout { link_id, hub_hash } => {
+            handle_hello_timeout(state, link_id, &hub_hash);
+        }
         WorkerCommand::Shutdown => {
             state.shutting_down = true;
+            for (_, handle) in state.hub_tasks.drain() {
+                handle.abort();
+            }
             for (hash, hl) in state.hub_links.drain() {
                 if let Err(e) = state.node.teardown_link(hl.link_id) {
                     warn!("RrcWorker: teardown failed for {}: {e}", hex::encode(hash));
@@ -294,6 +317,13 @@ async fn handle_command(state: &mut WorkerState, cmd: WorkerCommand) {
             }
             state.link_to_hub.clear();
         }
+    }
+}
+
+fn abort_hub_task(state: &mut WorkerState, hub_hash: &[u8]) {
+    let key = hub_hash.to_vec();
+    if let Some(handle) = state.hub_tasks.remove(&key) {
+        handle.abort();
     }
 }
 
@@ -319,27 +349,30 @@ fn spawn_connect_task(state: &mut WorkerState, hub_hash: Vec<u8>) {
         return;
     }
 
-    let dest_name = hub.dest_name.clone();
+    abort_hub_task(state, &hub_hash);
+
     let node = state.node.clone();
-    let identity_prv = state.identity_prv;
-    let hub_hash = hub_hash.clone();
+    let hub_hash_clone = hub_hash.clone();
+    let tx = state.tx.clone();
 
     if let Some(hub_mut) = state.manager.find_hub_mut(&hub_hash, None) {
         hub_mut.manual_disconnect = false;
         hub_mut.set_status(crate::rrc::HubStatus::Connecting, "Connecting");
     }
 
-    tokio::spawn(async move {
-        connect_to_hub(&node, &hub_hash, &dest_name, identity_prv).await;
+    let handle = tokio::spawn(async move {
+        let result = connect_to_hub(&node, &hub_hash_clone).await;
+        if result.is_none() {
+            let _ = tx.send(WorkerCommand::ConnectFailed {
+                hub_hash: hub_hash_clone,
+                reason: "Connect error".to_string(),
+            });
+        }
     });
+    state.hub_tasks.insert(hub_hash, handle);
 }
 
-async fn connect_to_hub(
-    node: &RnsNode,
-    hub_hash: &[u8],
-    _dest_name: &str,
-    _identity_prv: [u8; 64],
-) -> Option<[u8; 16]> {
+async fn connect_to_hub(node: &RnsNode, hub_hash: &[u8]) -> Option<[u8; 16]> {
     let dest_hash_arr: [u8; 16] = hub_hash.try_into().ok()?;
     let dest_hash = DestHash(dest_hash_arr);
 
@@ -490,26 +523,32 @@ fn spawn_hello_loop(state: &mut WorkerState, link_id: [u8; 16], hub_hash: Vec<u8
         None => return,
     };
 
-    tokio::spawn(async move {
+    abort_hub_task(state, &hub_hash);
+
+    let tx = state.tx.clone();
+    let hub_hash_clone = hub_hash.clone();
+    let handle = tokio::spawn(async move {
         for attempt in 0..HELLO_MAX_ATTEMPTS {
             debug!(
                 "RrcWorker: HELLO attempt {}/{} to {}",
                 attempt + 1,
                 HELLO_MAX_ATTEMPTS,
-                hex::encode(&hub_hash)
+                hex::encode(&hub_hash_clone)
             );
 
             if let Err(e) = node.send_on_link(link_id, hello_data.clone(), CONTEXT_NONE) {
                 warn!("RrcWorker: HELLO send failed: {e:?}");
+                break;
             }
 
             tokio::time::sleep(Duration::from_secs_f64(HELLO_RETRY_INTERVAL_SECS)).await;
         }
-        debug!(
-            "RrcWorker: HELLO attempts exhausted for {}",
-            hex::encode(&hub_hash)
-        );
+        let _ = tx.send(WorkerCommand::HelloTimeout {
+            link_id,
+            hub_hash: hub_hash_clone,
+        });
     });
+    state.hub_tasks.insert(hub_hash, handle);
 }
 
 fn handle_link_closed(state: &mut WorkerState, link_id: [u8; 16]) {
@@ -526,12 +565,10 @@ fn handle_link_closed(state: &mut WorkerState, link_id: [u8; 16]) {
         hub.reset_on_disconnect();
 
         if hub.auto_reconnect && !hub.manual_disconnect {
-            let backoff = hub.reconnect_backoff_secs();
             hub.reconnect_attempts = hub.reconnect_attempts.saturating_add(1);
+            let backoff = hub.reconnect_backoff_secs();
             let hash_clone = hub_hash.clone();
-            let node = state.node.clone();
-            let identity_prv = state.identity_prv;
-            let dest_name = hub.dest_name.clone();
+            let tx = state.tx.clone();
 
             debug!(
                 "RrcWorker: scheduling reconnect to {} in {:.1}s",
@@ -539,15 +576,20 @@ fn handle_link_closed(state: &mut WorkerState, link_id: [u8; 16]) {
                 backoff
             );
 
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs_f64(backoff)).await;
-                connect_to_hub(&node, &hash_clone, &dest_name, identity_prv).await;
+                let _ = tx.send(WorkerCommand::Connect {
+                    hub_hash: hash_clone,
+                });
             });
+            state.hub_tasks.insert(hub_hash, handle);
         }
     }
 }
 
 fn handle_disconnect(state: &mut WorkerState, hub_hash: &[u8]) {
+    abort_hub_task(state, hub_hash);
+
     if let Some(hub) = state.manager.find_hub_mut(hub_hash, None) {
         hub.manual_disconnect = true;
         hub.reconnect_attempts = 0;
@@ -592,22 +634,7 @@ fn handle_send_pong(state: &WorkerState, hub_hash: &[u8], payload: &[u8]) {
         .map(|(_, hl)| hl.link_id);
 
     if let Some(lid) = link_id {
-        let nick = state
-            .manager
-            .find_hub(hub_hash, None)
-            .and_then(|h| h.get_effective_nick());
-
-        let pong_env = make_envelope(
-            T_PONG,
-            &state.identity_hash,
-            None,
-            Some(ciborium::value::Value::Bytes(payload.to_vec())),
-            nick.as_deref(),
-            None,
-            None,
-        );
-        let data = encode_envelope(&pong_env);
-        if let Err(e) = state.node.send_on_link(lid, data, CONTEXT_NONE) {
+        if let Err(e) = state.node.send_on_link(lid, payload.to_vec(), CONTEXT_NONE) {
             warn!("RrcWorker: PONG send failed: {e:?}");
         }
     }
@@ -641,6 +668,7 @@ fn handle_link_data(state: &mut WorkerState, link_id: [u8; 16], data: Vec<u8>) {
                     hex::encode(hh),
                     hub_name.as_deref().unwrap_or("?")
                 );
+                abort_hub_task(state, hh);
                 if let Some(hub) = state.manager.find_hub_mut(hh, None) {
                     hub.reconnect_attempts = 0;
                     let rooms: Vec<String> = hub.rooms.iter().cloned().collect();
@@ -670,6 +698,8 @@ fn handle_link_data(state: &mut WorkerState, link_id: [u8; 16], data: Vec<u8>) {
                 ref kind,
                 size,
                 ref sha256,
+                ref encoding,
+                ref room,
             } => {
                 if let Some(hl) = state.hub_links.get_mut(&link_id) {
                     let exp = ResourceExpectation {
@@ -677,7 +707,8 @@ fn handle_link_data(state: &mut WorkerState, link_id: [u8; 16], data: Vec<u8>) {
                         kind: kind.clone(),
                         size,
                         sha256: sha256.clone(),
-                        encoding: None,
+                        encoding: encoding.clone(),
+                        room: room.clone(),
                         hub_hash: hub_hash.clone(),
                         expires: Instant::now()
                             + Duration::from_secs_f64(RESOURCE_EXPECTATION_TTL_SECS),
@@ -744,11 +775,20 @@ fn handle_resource_received(state: &mut WorkerState, link_id: [u8; 16], data: Ve
 
     match exp.kind.as_str() {
         RES_KIND_NOTICE | RES_KIND_MOTD => {
-            let text = String::from_utf8_lossy(&data).to_string();
+            let text = match exp.encoding.as_deref() {
+                Some("utf-8") | Some("UTF-8") | None => String::from_utf8_lossy(&data).to_string(),
+                Some(enc) => {
+                    debug!(
+                        "RrcWorker: unsupported encoding '{}', falling back to utf-8",
+                        enc
+                    );
+                    String::from_utf8_lossy(&data).to_string()
+                }
+            };
             if let Some(hub) = state.manager.find_hub_mut(&hub_hash, None) {
                 hub.record_notice(crate::rrc::RRCMessage {
                     kind: "notice".to_string(),
-                    room: None,
+                    room: exp.room.clone(),
                     src: None,
                     nick: None,
                     text,
@@ -779,6 +819,24 @@ fn handle_resource_failed(state: &mut WorkerState, link_id: [u8; 16]) {
     }
 }
 
+fn handle_connect_failed(state: &mut WorkerState, hub_hash: &[u8], _reason: &str) {
+    state.hub_tasks.remove(hub_hash);
+    if let Some(hub) = state.manager.find_hub_mut(hub_hash, None) {
+        hub.set_status(crate::rrc::HubStatus::Failed, _reason);
+    }
+}
+
+fn handle_hello_timeout(state: &mut WorkerState, link_id: [u8; 16], hub_hash: &[u8]) {
+    state.hub_tasks.remove(hub_hash);
+    if let Some(hub) = state.manager.find_hub_mut(hub_hash, None) {
+        if !hub.welcomed {
+            warn!("RrcWorker: WELCOME timeout for {}", hex::encode(hub_hash));
+            hub.set_status(crate::rrc::HubStatus::Failed, "WELCOME timeout");
+            let _ = state.node.teardown_link(link_id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,6 +864,7 @@ mod tests {
             size: 100,
             sha256: None,
             encoding: None,
+            room: None,
             hub_hash: vec![0xAA; 16],
             expires: Instant::now() - Duration::from_secs(1),
         };
@@ -817,6 +876,7 @@ mod tests {
             size: 200,
             sha256: None,
             encoding: None,
+            room: None,
             hub_hash: vec![0xAA; 16],
             expires: Instant::now() + Duration::from_secs(30),
         };
@@ -838,6 +898,7 @@ mod tests {
             size: 42,
             sha256: None,
             encoding: None,
+            room: None,
             hub_hash: vec![0xAA; 16],
             expires: Instant::now() + Duration::from_secs(30),
         };
@@ -877,6 +938,7 @@ mod tests {
             size: 50,
             sha256: None,
             encoding: None,
+            room: None,
             hub_hash: vec![0xAA; 16],
             expires: Instant::now() + Duration::from_secs(30),
         };
@@ -899,6 +961,7 @@ mod tests {
             size: 10,
             sha256: None,
             encoding: None,
+            room: None,
             hub_hash: vec![0xAA; 16],
             expires: Instant::now() + Duration::from_secs(30),
         };
@@ -908,6 +971,7 @@ mod tests {
             size: 20,
             sha256: None,
             encoding: None,
+            room: None,
             hub_hash: vec![0xAA; 16],
             expires: Instant::now() + Duration::from_secs(30),
         };
@@ -939,6 +1003,7 @@ mod tests {
             size: data.len() as u64,
             sha256: Some(hash.to_vec()),
             encoding: None,
+            room: None,
             hub_hash: vec![0xAA; 16],
             expires: Instant::now() + Duration::from_secs(30),
         };
@@ -990,12 +1055,16 @@ mod tests {
                 kind,
                 size,
                 sha256,
+                encoding,
+                room,
                 ..
             } => {
                 assert_eq!(resource_id, &[0x01, 0x02]);
                 assert_eq!(kind, "notice");
                 assert_eq!(*size, 42);
                 assert_eq!(sha256.as_deref(), Some(&vec![0xAA; 32][..]));
+                assert_eq!(encoding, &None);
+                assert_eq!(room, &None);
             }
             _ => panic!("expected ResourceAnnounced"),
         }
@@ -1017,6 +1086,7 @@ mod tests {
                 size: (i as u64 + 1) * 100,
                 sha256: None,
                 encoding: None,
+                room: None,
                 hub_hash: vec![0xAA; 16],
                 expires: Instant::now() + Duration::from_secs(30),
             };
@@ -1026,5 +1096,70 @@ mod tests {
         assert_eq!(hl.resource_expectations.len(), 5);
         assert_eq!(hl.find_by_size(300), Some(2));
         assert_eq!(hl.find_by_size(999), None);
+    }
+
+    #[test]
+    fn test_resource_expectation_with_room_and_encoding() {
+        let mut hl = HubLink {
+            link_id: [0u8; 16],
+            hub_hash: vec![0xAA; 16],
+            _dest_name: "rrc.hub".to_string(),
+            resource_expectations: Vec::new(),
+        };
+        let exp = ResourceExpectation {
+            resource_id: vec![1],
+            kind: "notice".to_string(),
+            size: 100,
+            sha256: None,
+            encoding: Some("utf-8".to_string()),
+            room: Some("general".to_string()),
+            hub_hash: vec![0xAA; 16],
+            expires: Instant::now() + Duration::from_secs(30),
+        };
+        assert_eq!(exp.room.as_deref(), Some("general"));
+        assert_eq!(exp.encoding.as_deref(), Some("utf-8"));
+        hl.add_expectation(exp);
+        let idx = hl.find_by_size(100).unwrap();
+        let removed = hl.remove(idx).unwrap();
+        assert_eq!(removed.room.as_deref(), Some("general"));
+        assert_eq!(removed.encoding.as_deref(), Some("utf-8"));
+    }
+
+    #[test]
+    fn test_resource_announced_with_room() {
+        let mut hub = make_hub();
+        let body = ciborium::value::Value::Map(vec![
+            (
+                ciborium::value::Value::from(B_RES_ID),
+                ciborium::value::Value::Bytes(vec![0x01]),
+            ),
+            (
+                ciborium::value::Value::from(B_RES_KIND),
+                ciborium::value::Value::Text("motd".to_string()),
+            ),
+            (
+                ciborium::value::Value::from(B_RES_SIZE),
+                ciborium::value::Value::from(10u64),
+            ),
+        ]);
+        let env = make_envelope(
+            T_RESOURCE_ENVELOPE,
+            &[0xCC; 16],
+            Some("general"),
+            Some(body),
+            None,
+            None,
+            None,
+        );
+        let encoded = encode_envelope(&env);
+        let events = hub.handle_packet(&encoded);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            RrcEvent::ResourceAnnounced { room, kind, .. } => {
+                assert_eq!(room.as_deref(), Some("general"));
+                assert_eq!(kind, "motd");
+            }
+            _ => panic!("expected ResourceAnnounced"),
+        }
     }
 }

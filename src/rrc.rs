@@ -288,6 +288,8 @@ pub enum RrcEvent {
         kind: String,
         size: u64,
         sha256: Option<Vec<u8>>,
+        encoding: Option<String>,
+        room: Option<String>,
     },
 }
 
@@ -932,6 +934,9 @@ impl RRCHubState {
                     let kind = map_get_str(body_pairs, B_RES_KIND);
                     let size = map_get(body_pairs, B_RES_SIZE).and_then(get_u64);
                     let sha256 = map_get_bytes(body_pairs, B_RES_SHA256).map(|b| b.to_vec());
+                    let encoding = map_get_str(body_pairs, B_RES_ENCODING).map(|s| s.to_string());
+                    let room_raw = map_get_str(pairs, K_ROOM);
+                    let room = room_raw.map(normalize_room);
 
                     if let (Some(rid), Some(kind)) = (rid, kind) {
                         let size = size.unwrap_or(0);
@@ -947,6 +952,8 @@ impl RRCHubState {
                             kind: kind.to_string(),
                             size,
                             sha256,
+                            encoding,
+                            room,
                         });
                     }
                 }
