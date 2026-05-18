@@ -91,7 +91,7 @@ def make_envelope(msg_type, src, room=None, body=None, nick=None, mid=None, ts=N
     env = {
         K_V: 1,
         K_T: int(msg_type),
-        K_ID: mid or os.urandom(8),
+        K_ID: mid or b"\x00" * 8,
         K_TS: ts or 1700000000000,
         K_SRC: src,
     }
@@ -169,7 +169,7 @@ def generate_rrc(out):
     write_file(os.path.join(rrc_dir, "rrc_error.cbor"), cbor_encode(error))
 
     # RESOURCE ENVELOPE
-    resource_id = os.urandom(16)
+    resource_id = b"\x01" * 16
     sha = hashlib.sha256(b"test resource data").digest()
     res_env = make_envelope(T_RESOURCE_ENVELOPE, src, room="general", body={
         B_RES_ID: resource_id,
