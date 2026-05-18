@@ -51,6 +51,10 @@ def parse_args():
                    help="Output directory for fixtures")
     return p.parse_args()
 
+
+def cbor_encode(obj):
+    return cbor.encode(obj, sort_keys=True)
+
 # ─── RRC Constants (matching Python RRC.py) ──────────────────────────────
 K_V, K_T, K_ID, K_TS, K_SRC = 0, 1, 2, 3, 4
 K_ROOM, K_BODY, K_NICK = 5, 6, 7
@@ -111,7 +115,7 @@ def generate_rrc(out):
         B_HELLO_VER: "0.1",
         B_HELLO_CAPS: {CAP_RESOURCE_ENVELOPE: True},
     })
-    write_file(os.path.join(rrc_dir, "rrc_hello.cbor"), cbor.encode(hello))
+    write_file(os.path.join(rrc_dir, "rrc_hello.cbor"), cbor_encode(hello))
 
     # WELCOME
     welcome = make_envelope(T_WELCOME, src, body={
@@ -126,43 +130,43 @@ def generate_rrc(out):
             L_RATE: 240,
         },
     })
-    write_file(os.path.join(rrc_dir, "rrc_welcome.cbor"), cbor.encode(welcome))
+    write_file(os.path.join(rrc_dir, "rrc_welcome.cbor"), cbor_encode(welcome))
 
     # JOIN
     join = make_envelope(T_JOIN, src, room="general", nick="alice")
-    write_file(os.path.join(rrc_dir, "rrc_join.cbor"), cbor.encode(join))
+    write_file(os.path.join(rrc_dir, "rrc_join.cbor"), cbor_encode(join))
 
     # JOINED (server confirmation)
     joined = make_envelope(T_JOINED, src, room="general", nick="alice")
-    write_file(os.path.join(rrc_dir, "rrc_joined.cbor"), cbor.encode(joined))
+    write_file(os.path.join(rrc_dir, "rrc_joined.cbor"), cbor_encode(joined))
 
     # MSG
     msg = make_envelope(T_MSG, src, room="general", body="Hello world!", nick="alice")
-    write_file(os.path.join(rrc_dir, "rrc_msg.cbor"), cbor.encode(msg))
+    write_file(os.path.join(rrc_dir, "rrc_msg.cbor"), cbor_encode(msg))
 
     # NOTICE
     notice = make_envelope(T_NOTICE, src, room="general", body="alice joined the room")
-    write_file(os.path.join(rrc_dir, "rrc_notice.cbor"), cbor.encode(notice))
+    write_file(os.path.join(rrc_dir, "rrc_notice.cbor"), cbor_encode(notice))
 
     # PART
     part = make_envelope(T_PART, src, room="general", nick="alice")
-    write_file(os.path.join(rrc_dir, "rrc_part.cbor"), cbor.encode(part))
+    write_file(os.path.join(rrc_dir, "rrc_part.cbor"), cbor_encode(part))
 
     # PARTED
     parted = make_envelope(T_PARTED, src, room="general", nick="alice")
-    write_file(os.path.join(rrc_dir, "rrc_parted.cbor"), cbor.encode(parted))
+    write_file(os.path.join(rrc_dir, "rrc_parted.cbor"), cbor_encode(parted))
 
     # PING
     ping = make_envelope(T_PING, src)
-    write_file(os.path.join(rrc_dir, "rrc_ping.cbor"), cbor.encode(ping))
+    write_file(os.path.join(rrc_dir, "rrc_ping.cbor"), cbor_encode(ping))
 
     # PONG
     pong = make_envelope(T_PONG, src)
-    write_file(os.path.join(rrc_dir, "rrc_pong.cbor"), cbor.encode(pong))
+    write_file(os.path.join(rrc_dir, "rrc_pong.cbor"), cbor_encode(pong))
 
     # ERROR
     error = make_envelope(T_ERROR, src, body="Room does not exist")
-    write_file(os.path.join(rrc_dir, "rrc_error.cbor"), cbor.encode(error))
+    write_file(os.path.join(rrc_dir, "rrc_error.cbor"), cbor_encode(error))
 
     # RESOURCE ENVELOPE
     resource_id = os.urandom(16)
@@ -174,13 +178,13 @@ def generate_rrc(out):
         B_RES_SHA256: sha,
         B_RES_ENCODING: "utf-8",
     })
-    write_file(os.path.join(rrc_dir, "rrc_resource_envelope.cbor"), cbor.encode(res_env))
+    write_file(os.path.join(rrc_dir, "rrc_resource_envelope.cbor"), cbor_encode(res_env))
 
     # History log: 3 concatenated CBOR entries
     h1 = {"k": "msg", "s": src, "n": "alice", "t": "Hello from history!", "ts": 1700000001000, "m": False}
     h2 = {"k": "system", "s": None, "n": None, "t": "alice joined general", "ts": 1700000002000, "m": False}
     h3 = {"k": "notice", "s": src, "n": None, "t": "Welcome to TestHub", "ts": 1700000003000, "m": False}
-    history_data = cbor.encode(h1) + cbor.encode(h2) + cbor.encode(h3)
+    history_data = cbor_encode(h1) + cbor_encode(h2) + cbor_encode(h3)
     write_file(os.path.join(rrc_dir, "rrc_history_3entries.log"), history_data)
 
     # Hub registry: 2 hubs
@@ -210,7 +214,7 @@ def generate_rrc(out):
             },
         ]
     }
-    write_file(os.path.join(rrc_dir, "rrc_registry.cbor"), cbor.encode(registry))
+    write_file(os.path.join(rrc_dir, "rrc_registry.cbor"), cbor_encode(registry))
 
     # Write expected values as JSON for Rust tests to validate
     expected = {
@@ -286,14 +290,14 @@ def generate_directory(out):
             (1700000003.0, hash3, b"", "pn"),
         ]
     }
-    write_file(os.path.join(d_dir, "directory_full.cbor"), cbor.encode(directory))
+    write_file(os.path.join(d_dir, "directory_full.cbor"), cbor_encode(directory))
 
     # Minimal directory (empty)
     minimal = {
         "entry_list": [],
         "announce_stream": [],
     }
-    write_file(os.path.join(d_dir, "directory_minimal.cbor"), cbor.encode(minimal))
+    write_file(os.path.join(d_dir, "directory_minimal.cbor"), cbor_encode(minimal))
 
     expected = {
         "full_entry_count": 3,
@@ -344,7 +348,7 @@ def generate_node(out):
         "served_page_requests": 100,
         "served_file_requests": 50,
     }
-    write_file(os.path.join(n_dir, "peer_settings.cbor"), cbor.encode(settings))
+    write_file(os.path.join(n_dir, "peer_settings.cbor"), cbor_encode(settings))
 
     expected = {
         "hash1_hex": hash1.hex(),
