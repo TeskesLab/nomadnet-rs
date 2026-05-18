@@ -132,13 +132,12 @@ fn test_identity_hash_hex_len() {
 }
 
 #[test]
-fn test_peer_settings_load_python_cbor() {
+fn test_peer_settings_load_cbor() {
     let data = load_fixture("peer_settings.cbor");
     let expected = load_expected();
     let expected_ps = &expected["peer_settings"];
 
-    let settings =
-        PeerSettings::load_from_bytes(&data).expect("failed to load Python peer settings CBOR");
+    let settings = PeerSettings::load_from_bytes(&data).expect("failed to load peer settings CBOR");
 
     assert_eq!(
         settings.display_name,
@@ -163,7 +162,7 @@ fn test_peer_settings_load_python_cbor() {
 }
 
 #[test]
-fn test_peer_settings_roundtrip_after_python_load() {
+fn test_peer_settings_cbor_roundtrip() {
     let data = load_fixture("peer_settings.cbor");
 
     let settings = PeerSettings::load_from_bytes(&data).unwrap();

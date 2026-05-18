@@ -11,8 +11,8 @@ This crate aims for **feature parity** with the Python NomadNet implementation a
 
 ```sh
 cargo fmt --all --check          # format check (CI enforces)
-cargo clippy --all-targets -- -D warnings   # lint (both features)
-cargo clippy --all-targets --features serve -- -D warnings
+cargo clippy --all-targets -- -D warnings   # lint (default features)
+cargo clippy --all-targets --features serve -- -D warnings  # lint (serve feature)
 cargo test --all-targets         # unit + integration tests
 cargo test --all-targets --features serve   # includes binary tests
 ```

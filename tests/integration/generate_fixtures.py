@@ -226,8 +226,28 @@ def generate_rrc(out):
         "history_messages": ["Hello from history!", "alice joined general", "Welcome to TestHub"],
         "registry_hub_count": 2,
         "registry_hubs": [
-            {"name": "TestHub", "rooms": ["general", "random"], "parted_rooms": ["dev"], "nick": "alice"},
-            {"name": "OtherHub", "rooms": ["lobby"], "parted_rooms": [], "nick": None},
+            {
+                "hash": (b"\x11\x22\x33\x44" * 4).hex(),
+                "dest_name": "rrc.hub",
+                "name": "TestHub",
+                "rooms": ["general", "random"],
+                "parted_rooms": ["dev"],
+                "auto_reconnect": True,
+                "auto_list": True,
+                "auto_who": False,
+                "nick": "alice",
+            },
+            {
+                "hash": (b"\x55\x66\x77\x88" * 4).hex(),
+                "dest_name": "rrc.hub",
+                "name": "OtherHub",
+                "rooms": ["lobby"],
+                "parted_rooms": [],
+                "auto_reconnect": False,
+                "auto_list": False,
+                "auto_who": False,
+                "nick": None,
+            },
         ],
     }
     write_file(os.path.join(rrc_dir, "rrc_expected.json"), json.dumps(expected, indent=2))
@@ -299,7 +319,10 @@ def generate_node(out):
     write_file(os.path.join(n_dir, "allowed_with_comments.txt"),
                "# This is a comment\n" + hash1.hex() + "\n\n" + "invalid\n" + hash2.hex() + "\n")
 
-    # PeerSettings CBOR (matching what Rust produces)
+    # PeerSettings CBOR — this is a Rust-format CBOR fixture.
+    # Python NomadNet stores peer settings as msgpack with different keys
+    # (e.g. "announce_interval" in minutes vs "announce_interval_secs").
+    # This fixture tests CBOR roundtrip, not Python interop.
     settings = {
         "display_name": "TestPeer",
         "announce_interval_secs": 600,

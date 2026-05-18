@@ -316,23 +316,66 @@ fn test_load_python_hub_registry() {
     std::fs::write(&registry_path, &data).unwrap();
 
     let mut mgr = make_test_mgr(storage);
-    let hub1 = vec![
-        0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33,
-        0x44,
-    ];
-    let hub2 = vec![
-        0x55, 0x66, 0x77, 0x88, 0x55, 0x66, 0x77, 0x88, 0x55, 0x66, 0x77, 0x88, 0x55, 0x66, 0x77,
-        0x88,
-    ];
-    mgr.add_hub(hub1.clone(), None, None);
-    mgr.add_hub(hub2.clone(), None, None);
     mgr.load();
 
     let expected_hubs = expected["registry_hubs"].as_array().unwrap();
     assert_eq!(expected_hubs.len(), 2, "expected 2 hubs in fixture");
 
-    let found = mgr.find_hub(&hub1, None);
-    assert!(found.is_some(), "hub1 should exist after load");
+    for hub_val in expected_hubs {
+        let hash_hex = hub_val["hash"].as_str().unwrap();
+        let hub_hash = hex::decode(hash_hex).unwrap();
+        let dest_name = hub_val["dest_name"].as_str();
+
+        let hub = mgr
+            .find_hub(&hub_hash, dest_name)
+            .unwrap_or_else(|| panic!("hub {} should exist after load", hash_hex));
+
+        let expected_rooms: Vec<&str> = hub_val["rooms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for room in &expected_rooms {
+            assert!(
+                hub.rooms.contains(*room),
+                "hub {} should contain room '{}'",
+                hash_hex,
+                room
+            );
+        }
+
+        if let Some(parted) = hub_val["parted_rooms"].as_array() {
+            for room in parted {
+                let room_name = room.as_str().unwrap();
+                assert!(
+                    hub.messages.contains_key(room_name),
+                    "hub {} should have message buffer for parted room '{}'",
+                    hash_hex,
+                    room_name
+                );
+            }
+        }
+
+        if let Some(ar) = hub_val["auto_reconnect"].as_bool() {
+            assert_eq!(hub.auto_reconnect, ar, "auto_reconnect for {}", hash_hex);
+        }
+        if let Some(al) = hub_val["auto_list"].as_bool() {
+            assert_eq!(hub.auto_list, al, "auto_list for {}", hash_hex);
+        }
+        if let Some(aw) = hub_val["auto_who"].as_bool() {
+            assert_eq!(hub.auto_who, aw, "auto_who for {}", hash_hex);
+        }
+
+        if let Some(nick) = hub_val.get("nick").and_then(|v| v.as_str()) {
+            assert_eq!(
+                hub.nick_override.as_deref(),
+                Some(nick),
+                "nick for {}",
+                hash_hex
+            );
+        }
+    }
 }
 
 #[test]

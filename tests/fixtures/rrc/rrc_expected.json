@@ -66,6 +66,8 @@
   "registry_hub_count": 2,
   "registry_hubs": [
     {
+      "hash": "11223344112233441122334411223344",
+      "dest_name": "rrc.hub",
       "name": "TestHub",
       "rooms": [
         "general",
@@ -74,14 +76,22 @@
       "parted_rooms": [
         "dev"
       ],
+      "auto_reconnect": true,
+      "auto_list": true,
+      "auto_who": false,
       "nick": "alice"
     },
     {
+      "hash": "55667788556677885566778855667788",
+      "dest_name": "rrc.hub",
       "name": "OtherHub",
       "rooms": [
         "lobby"
       ],
       "parted_rooms": [],
+      "auto_reconnect": false,
+      "auto_list": false,
+      "auto_who": false,
       "nick": null
     }
   ]

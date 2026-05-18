@@ -155,16 +155,31 @@ fn test_load_python_minimal_directory() {
 #[test]
 fn test_directory_roundtrip_preserves_entries() {
     let data = load_fixture("directory_full.cbor");
+    let expected = load_expected();
 
     let mut dir1 = NomadDirectory::new();
     dir1.load_from_bytes(&data).unwrap();
-    let count1 = dir1.len();
 
     let saved = dir1.save_to_bytes();
 
     let mut dir2 = NomadDirectory::new();
     dir2.load_from_bytes(&saved).unwrap();
-    assert_eq!(dir2.len(), count1, "roundtrip entry count");
+
+    assert_eq!(dir2.len(), dir1.len(), "node entry count roundtrip");
+
+    let entries = expected["entries"].as_array().unwrap();
+    for entry_val in entries {
+        let hash = hex::decode(entry_val["hash_hex"].as_str().unwrap()).unwrap();
+        let mut h = [0u8; 16];
+        h.copy_from_slice(&hash);
+
+        let p1 = dir1.find(&h).expect("dir1 should have peer");
+        let p2 = dir2
+            .find(&h)
+            .expect("dir2 should have peer after roundtrip");
+        assert_eq!(p1.display_name, p2.display_name, "display_name roundtrip");
+        assert_eq!(p1.trust_level, p2.trust_level, "trust_level roundtrip");
+    }
 }
 
 #[test]
