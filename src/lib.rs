@@ -72,7 +72,10 @@ pub mod rrc;
 pub mod types;
 pub mod util;
 
-pub use browser::{parse_url_fields, NomadBrowser, ParsedUrlFields};
+pub use browser::{
+    expand_shorthands, parse_url_fields, BrowseCache, BrowserHistory, HistoryEntry, HistoryGuard,
+    NomadBrowser, PagePartial, ParsedUrlFields, PartialManager,
+};
 pub use directory::{associated_lxmf_dest_hash, is_nomadnet_announce, NomadDirectory};
 pub use micron::{MicronBuilder, TableAlign};
 pub use micron_parser::{
@@ -96,6 +99,8 @@ pub use types::{
     AnnounceKind, AnnounceStreamEntry, DeliveryMethod, DirectoryEntry, PeerEntry, TrustLevel,
 };
 pub use types::{
-    BrowseEvent, NodeConfig, NomadError, ANNOUNCE_STREAM_MAXLENGTH, MAX_DIRECTORY_ENTRIES,
+    BrowseEvent, NodeConfig, NomadError, ANNOUNCE_STREAM_MAXLENGTH, DEFAULT_CACHE_TIME_SECS,
+    DEST_TYPE_LXMF_DELIVERY, DEST_TYPE_NOMADNET_NODE, DEST_TYPE_RRC_HUB, MAX_DIRECTORY_ENTRIES,
+    SHORTHAND_LXMF, SHORTHAND_NNN, SHORTHAND_RRC,
 };
 pub use util::{sanitize_name, strip_modifiers};

@@ -1,16 +1,388 @@
 use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rns_net::{LinkId, RnsNode};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tracing::{debug, warn};
 
-use crate::types::{BrowseEvent, NomadError};
+use crate::types::{
+    BrowseEvent, NomadError, DEFAULT_CACHE_TIME_SECS, DEST_TYPE_LXMF_DELIVERY,
+    DEST_TYPE_NOMADNET_NODE, DEST_TYPE_RRC_HUB, SHORTHAND_LXMF, SHORTHAND_NNN, SHORTHAND_RRC,
+};
 
 struct PendingRequest {
     path: String,
     data: Vec<u8>,
+}
+
+/// Expand NomadNet URL type shorthands to their full destination type names.
+///
+/// Maps `"nnn"` → `"nomadnetwork.node"`, `"lxmf"` → `"lxmf.delivery"`,
+/// `"rrc"` → `"rrc.hub.session"`. Unknown shorthands are returned as-is.
+pub fn expand_shorthands(shorthand: &str) -> &str {
+    match shorthand {
+        SHORTHAND_NNN => DEST_TYPE_NOMADNET_NODE,
+        SHORTHAND_LXMF => DEST_TYPE_LXMF_DELIVERY,
+        SHORTHAND_RRC => DEST_TYPE_RRC_HUB,
+        other => other,
+    }
+}
+
+/// File-based page cache using SHA-256 URL keys with TTL expiry.
+///
+/// Cache files are stored as `<sha256_hex>_<expires_epoch_secs>` in the
+/// configured cache directory, matching the Python NomadNet format.
+pub struct BrowseCache {
+    cache_dir: PathBuf,
+}
+
+impl BrowseCache {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self { cache_dir }
+    }
+
+    fn url_hash(url: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(url.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+    }
+
+    /// Store page content in the cache with the given TTL.
+    pub fn put(&self, url: &str, data: &[u8], ttl_secs: u64) {
+        if ttl_secs == 0 || self.cache_dir.as_os_str().is_empty() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&self.cache_dir);
+        let hash = Self::url_hash(url);
+        let expires = Self::now_secs() + ttl_secs;
+        let filename = format!("{hash}_{expires}");
+        let path = self.cache_dir.join(&filename);
+        if let Err(e) = std::fs::write(&path, data) {
+            warn!(
+                "BrowseCache: failed to write cache file {}: {e}",
+                path.display()
+            );
+        }
+    }
+
+    /// Look up cached content for a URL. Returns `None` if not found or expired.
+    ///
+    /// Expired entries are deleted on read.
+    pub fn get(&self, url: &str) -> Option<Vec<u8>> {
+        if self.cache_dir.as_os_str().is_empty() {
+            return None;
+        }
+        let hash = Self::url_hash(url);
+        let now = Self::now_secs();
+        let dir = std::fs::read_dir(&self.cache_dir).ok()?;
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with(&hash) {
+                continue;
+            }
+            let parts: Vec<&str> = name_str.splitn(2, '_').collect();
+            let expires: u64 = parts.get(1)?.parse().ok()?;
+            if expires <= now {
+                let _ = std::fs::remove_file(entry.path());
+                continue;
+            }
+            return std::fs::read(entry.path()).ok();
+        }
+        None
+    }
+
+    /// Remove all cached entries for a URL (e.g. on reload).
+    pub fn invalidate(&self, url: &str) {
+        if self.cache_dir.as_os_str().is_empty() {
+            return;
+        }
+        let hash = Self::url_hash(url);
+        let dir = match std::fs::read_dir(&self.cache_dir) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&hash) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Remove all expired entries from the cache directory.
+    pub fn clean_expired(&self) {
+        if self.cache_dir.as_os_str().is_empty() {
+            return;
+        }
+        let now = Self::now_secs();
+        let dir = match std::fs::read_dir(&self.cache_dir) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        for entry in dir.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let parts: Vec<&str> = name_str.splitn(2, '_').collect();
+            if let Some(expires_str) = parts.get(1) {
+                if let Ok(expires) = expires_str.parse::<u64>() {
+                    if expires <= now {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A single entry in the browser history.
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub dest_hash: [u8; 16],
+    pub path: String,
+    pub request_data: Option<Vec<u8>>,
+}
+
+/// Guard indicating why a navigation is happening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryGuard {
+    Normal,
+    Back,
+    Forward,
+    Reload,
+}
+
+/// Back/forward/reload history stack matching Python NomadNet browser behavior.
+///
+/// The history is a forward-growing list where entries ahead of the pointer are
+/// truncated when navigating to a new page.
+pub struct BrowserHistory {
+    entries: Vec<HistoryEntry>,
+    pointer: usize,
+    guard: HistoryGuard,
+}
+
+impl BrowserHistory {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            pointer: 0,
+            guard: HistoryGuard::Normal,
+        }
+    }
+
+    /// Insert a new entry at the current pointer, truncating forward entries.
+    pub fn push(&mut self, entry: HistoryEntry) {
+        self.entries.insert(self.pointer, entry);
+        self.pointer += 1;
+        if self.entries.len() > self.pointer {
+            self.entries.truncate(self.pointer);
+        }
+    }
+
+    /// Navigate back one step. Returns the entry to load, or `None` if at the beginning.
+    pub fn back(&mut self) -> Option<HistoryEntry> {
+        if self.pointer == 0 {
+            return None;
+        }
+        self.pointer = self.pointer.saturating_sub(1);
+        self.entries.get(self.pointer).cloned()
+    }
+
+    /// Navigate forward one step. Returns the entry to load, or `None` if at the end.
+    pub fn forward(&mut self) -> Option<HistoryEntry> {
+        if self.pointer >= self.entries.len() {
+            return None;
+        }
+        self.pointer += 1;
+        self.entries.get(self.pointer - 1).cloned()
+    }
+
+    /// Current history pointer position (1-indexed in Python style).
+    pub fn pointer(&self) -> usize {
+        self.pointer
+    }
+
+    /// Number of entries in the history.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the history is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Get the current navigation guard.
+    pub fn guard(&self) -> HistoryGuard {
+        self.guard
+    }
+
+    /// Set the navigation guard.
+    pub fn set_guard(&mut self, guard: HistoryGuard) {
+        self.guard = guard;
+    }
+
+    /// Reset the guard back to Normal.
+    pub fn reset_guard(&mut self) {
+        self.guard = HistoryGuard::Normal;
+    }
+
+    /// Whether the current navigation should write to history.
+    pub fn should_write(&self) -> bool {
+        self.guard == HistoryGuard::Normal
+    }
+}
+
+impl Default for BrowserHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A tracked partial sub-page with its refresh state.
+#[derive(Clone, Debug)]
+pub struct PagePartial {
+    pub partial_hash: String,
+    pub partial_id: Option<String>,
+    pub url: String,
+    pub fields: Option<String>,
+    pub refresh: Option<f64>,
+    pub content: Option<Vec<u8>>,
+    pub updated: Option<f64>,
+    pub failed: bool,
+}
+
+/// Manages partial sub-pages for a loaded page, handling periodic refresh.
+pub struct PartialManager {
+    partials: HashMap<String, PagePartial>,
+}
+
+impl PartialManager {
+    pub fn new() -> Self {
+        Self {
+            partials: HashMap::new(),
+        }
+    }
+
+    /// Register partials from parsed Micron blocks.
+    pub fn register_from_blocks(&mut self, blocks: &[crate::micron_parser::MicronBlock]) {
+        for block in blocks {
+            if let crate::micron_parser::MicronBlock::Partial {
+                url,
+                refresh,
+                fields,
+                partial_id,
+            } = block
+            {
+                let descriptor = format!("{url}`{refresh:?}`{fields:?}");
+                let mut hasher = Sha256::new();
+                hasher.update(descriptor.as_bytes());
+                let partial_hash = hex::encode(hasher.finalize());
+
+                self.partials
+                    .entry(partial_hash.clone())
+                    .or_insert_with(|| PagePartial {
+                        partial_hash: partial_hash.clone(),
+                        partial_id: partial_id.clone(),
+                        url: url.clone(),
+                        fields: fields.clone(),
+                        refresh: *refresh,
+                        content: None,
+                        updated: None,
+                        failed: false,
+                    });
+            }
+        }
+    }
+
+    /// Clear all partials (e.g. on new page load).
+    pub fn clear(&mut self) {
+        self.partials.clear();
+    }
+
+    /// Get all registered partials.
+    pub fn partials(&self) -> &HashMap<String, PagePartial> {
+        &self.partials
+    }
+
+    /// Get mutable reference to all partials.
+    pub fn partials_mut(&mut self) -> &mut HashMap<String, PagePartial> {
+        &mut self.partials
+    }
+
+    /// Find partials that need updating based on their refresh interval.
+    pub fn stale_partials(&self, now: f64) -> Vec<&PagePartial> {
+        self.partials
+            .values()
+            .filter(|p| {
+                if p.failed {
+                    return false;
+                }
+                match (p.updated, p.refresh) {
+                    (None, _) => true,
+                    (Some(last), Some(interval)) if interval >= 1.0 => now - last >= interval,
+                    _ => false,
+                }
+            })
+            .collect()
+    }
+
+    /// Find partials matching specific partial IDs (for manual refresh).
+    pub fn find_by_ids<'a>(&'a self, ids: &[&str]) -> Vec<&'a PagePartial> {
+        self.partials
+            .values()
+            .filter(|p| {
+                p.partial_id
+                    .as_ref()
+                    .map(|id| ids.contains(&id.as_str()))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Mark a partial as updated with the given content.
+    pub fn mark_updated(&mut self, partial_hash: &str, content: Vec<u8>, now: f64) {
+        if let Some(p) = self.partials.get_mut(partial_hash) {
+            p.content = Some(content);
+            p.updated = Some(now);
+            p.failed = false;
+        }
+    }
+
+    /// Mark a partial as failed.
+    pub fn mark_failed(&mut self, partial_hash: &str) {
+        if let Some(p) = self.partials.get_mut(partial_hash) {
+            p.failed = true;
+        }
+    }
+
+    /// Number of tracked partials.
+    pub fn len(&self) -> usize {
+        self.partials.len()
+    }
+
+    /// Whether any partials are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.partials.is_empty()
+    }
+}
+
+impl Default for PartialManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Parsed result of a URL containing backtick-delimited field data.
@@ -59,6 +431,15 @@ pub fn parse_url_fields(url: &str) -> ParsedUrlFields {
     }
 }
 
+/// Result of dispatching a link via [`NomadBrowser::handle_link`].
+#[derive(Clone, Debug)]
+pub enum LinkAction {
+    NomadNetNode { target: String },
+    LxmfLink { dest_hash: [u8; 16] },
+    RrcLink,
+    RefreshPartials(Vec<String>),
+}
+
 /// Fetches pages from remote NomadNet nodes via RNS Link request/response.
 ///
 /// Maintains link state and emits [`BrowseEvent`]s through a channel. Use
@@ -70,6 +451,9 @@ pub struct NomadBrowser {
     dest_to_link: Arc<Mutex<HashMap<[u8; 16], [u8; 16]>>>,
     event_tx: Sender<BrowseEvent>,
     event_rx: Arc<Mutex<Option<Receiver<BrowseEvent>>>>,
+    cache: BrowseCache,
+    history: Arc<Mutex<BrowserHistory>>,
+    partials: Arc<Mutex<PartialManager>>,
 }
 
 impl NomadBrowser {
@@ -81,12 +465,99 @@ impl NomadBrowser {
             dest_to_link: Arc::new(Mutex::new(HashMap::new())),
             event_tx,
             event_rx: Arc::new(Mutex::new(Some(event_rx))),
+            cache: BrowseCache::new(PathBuf::new()),
+            history: Arc::new(Mutex::new(BrowserHistory::new())),
+            partials: Arc::new(Mutex::new(PartialManager::new())),
         }
+    }
+
+    /// Create a browser with a cache directory for page caching.
+    pub fn with_cache_dir(cache_dir: PathBuf) -> Self {
+        let mut browser = Self::new();
+        browser.cache = BrowseCache::new(cache_dir.clone());
+        browser.cache.clean_expired();
+        browser
     }
 
     pub fn events(&self) -> Receiver<BrowseEvent> {
         let mut guard = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
         guard.take().expect("events() called more than once")
+    }
+
+    pub fn cache(&self) -> &BrowseCache {
+        &self.cache
+    }
+
+    pub fn history(&self) -> &Arc<Mutex<BrowserHistory>> {
+        &self.history
+    }
+
+    pub fn partials(&self) -> &Arc<Mutex<PartialManager>> {
+        &self.partials
+    }
+
+    /// Build the canonical URL string for a destination and path.
+    pub fn current_url(dest_hash: &[u8; 16], path: &str) -> String {
+        format!("{}:{}", hex::encode(dest_hash), path)
+    }
+
+    /// Handle a generic link by dispatching to the appropriate handler.
+    ///
+    /// Link format: `[type@]<target>[:<path>]`
+    /// - `nnn@<hex>` or bare hex → nomadnetwork.node
+    /// - `lxmf@<hex>` → lxmf.delivery
+    /// - `rrc://...` → rrc hub
+    /// - `p:<partial_ids>` → partial refresh
+    pub fn handle_link(&self, link_target: &str) -> Result<LinkAction, String> {
+        if link_target.starts_with("rrc://") {
+            self.handle_rrc_link(link_target)?;
+            return Ok(LinkAction::RrcLink);
+        }
+
+        if let Some(ids_str) = link_target.strip_prefix("p:") {
+            let ids: Vec<&str> = ids_str.split(':').filter(|s| !s.is_empty()).collect();
+            if !ids.is_empty() {
+                let partials = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+                let stale = partials.find_by_ids(&ids);
+                let hashes: Vec<String> = stale.iter().map(|p| p.partial_hash.clone()).collect();
+                return Ok(LinkAction::RefreshPartials(hashes));
+            }
+        }
+
+        if let Some(at_pos) = link_target.find('@') {
+            let shorthand = &link_target[..at_pos];
+            let target = &link_target[at_pos + 1..];
+            let dest_type = expand_shorthands(shorthand);
+
+            match dest_type {
+                DEST_TYPE_LXMF_DELIVERY => {
+                    let hash_bytes =
+                        hex::decode(target).map_err(|_| "invalid hex in lxmf link target")?;
+                    let dest_hash: [u8; 16] = hash_bytes
+                        .try_into()
+                        .map_err(|_| "lxmf target must be 16 bytes (32 hex chars)")?;
+                    self.emit_event(
+                        BrowseEvent::LxmfLinkReceived { dest_hash },
+                        "LxmfLinkReceived",
+                    );
+                    return Ok(LinkAction::LxmfLink { dest_hash });
+                }
+                DEST_TYPE_NOMADNET_NODE => {
+                    return Ok(LinkAction::NomadNetNode {
+                        target: target.to_string(),
+                    });
+                }
+                DEST_TYPE_RRC_HUB => {
+                    self.handle_rrc_link(target)?;
+                    return Ok(LinkAction::RrcLink);
+                }
+                _ => return Err(format!("unknown destination type: {dest_type}")),
+            }
+        }
+
+        Ok(LinkAction::NomadNetNode {
+            target: link_target.to_string(),
+        })
     }
 
     pub fn handle_link_established(&self, link_id: LinkId, dest_hash: [u8; 16]) {
@@ -213,6 +684,26 @@ impl NomadBrowser {
                 content: data,
             }
         } else {
+            let url = Self::current_url(&dest_hash, &path);
+            let cache_secs = self.extract_cache_secs(&data);
+
+            {
+                let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+                if history.should_write() {
+                    history.push(HistoryEntry {
+                        dest_hash,
+                        path: path.clone(),
+                        request_data: None,
+                    });
+                    history.reset_guard();
+                }
+            }
+
+            if cache_secs > 0 {
+                self.cache.put(&url, &data, cache_secs);
+                self.emit_event(BrowseEvent::PageCached { url }, "PageCached");
+            }
+
             BrowseEvent::PageReceived {
                 dest_hash,
                 path,
@@ -386,6 +877,99 @@ impl NomadBrowser {
         );
         Ok(())
     }
+
+    /// Extract cache seconds from the `#!c=<secs>` Micron directive.
+    fn extract_cache_secs(&self, data: &[u8]) -> u64 {
+        let text = match std::str::from_utf8(data) {
+            Ok(t) => t,
+            Err(_) => return DEFAULT_CACHE_TIME_SECS,
+        };
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("#!c=") {
+            let secs_str = rest
+                .split(['\n', '\r'])
+                .next()
+                .unwrap_or("");
+            if let Ok(secs) = secs_str.trim().parse::<u64>() {
+                return secs;
+            }
+        }
+        DEFAULT_CACHE_TIME_SECS
+    }
+
+    /// Try to serve a page from cache. Returns `true` if a cached copy was found.
+    pub fn try_cache(&self, dest_hash: &[u8; 16], path: &str) -> Option<Vec<u8>> {
+        let url = Self::current_url(dest_hash, path);
+        self.cache.get(&url)
+    }
+
+    /// Navigate back in history. Returns the entry to load.
+    pub fn history_back(&self) -> Option<HistoryEntry> {
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = history.back()?;
+        history.set_guard(HistoryGuard::Back);
+        self.emit_event(
+            BrowseEvent::HistoryNavigated {
+                dest_hash: entry.dest_hash,
+                path: entry.path.clone(),
+            },
+            "HistoryBack",
+        );
+        Some(entry)
+    }
+
+    /// Navigate forward in history. Returns the entry to load.
+    pub fn history_forward(&self) -> Option<HistoryEntry> {
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = history.forward()?;
+        history.set_guard(HistoryGuard::Forward);
+        self.emit_event(
+            BrowseEvent::HistoryNavigated {
+                dest_hash: entry.dest_hash,
+                path: entry.path.clone(),
+            },
+            "HistoryForward",
+        );
+        Some(entry)
+    }
+
+    /// Reload the current page (invalidate cache and re-fetch).
+    pub fn reload(&self, dest_hash: &[u8; 16], path: &str) {
+        let url = Self::current_url(dest_hash, path);
+        self.cache.invalidate(&url);
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        history.set_guard(HistoryGuard::Reload);
+    }
+
+    /// Register partials from parsed Micron blocks for this page.
+    pub fn register_partials(&self, blocks: &[crate::micron_parser::MicronBlock]) {
+        let mut partials = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+        partials.register_from_blocks(blocks);
+    }
+
+    /// Clear all partials (e.g. when loading a new page).
+    pub fn clear_partials(&self) {
+        let mut partials = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+        partials.clear();
+    }
+
+    /// Get partials that need updating.
+    pub fn stale_partials(&self, now: f64) -> Vec<PagePartial> {
+        let partials = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+        partials.stale_partials(now).into_iter().cloned().collect()
+    }
+
+    /// Mark a partial as updated.
+    pub fn mark_partial_updated(&self, partial_hash: &str, content: Vec<u8>, now: f64) {
+        let mut partials = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+        partials.mark_updated(partial_hash, content, now);
+    }
+
+    /// Mark a partial as failed.
+    pub fn mark_partial_failed(&self, partial_hash: &str) {
+        let mut partials = self.partials.lock().unwrap_or_else(|e| e.into_inner());
+        partials.mark_failed(partial_hash);
+    }
 }
 
 impl Default for NomadBrowser {
@@ -431,6 +1015,11 @@ mod tests {
 
         browser.handle_response(LinkId(link_id), [0u8; 16], b"ok".to_vec());
 
+        let first_event = events.try_recv().expect("expected event");
+        match first_event {
+            BrowseEvent::PageCached { .. } => {}
+            other => panic!("expected PageCached event, got {other:?}"),
+        }
         let page_event = events.try_recv().expect("expected page event");
         match page_event {
             BrowseEvent::PageReceived { path, .. } => assert_eq!(path, "/page/first.mu"),
@@ -676,6 +1265,14 @@ mod tests {
 
         browser.handle_response(link_id, [0u8; 16], b"page content".to_vec());
 
+        let cached = events.try_recv().expect("expected cached event");
+        match cached {
+            BrowseEvent::PageCached { url } => {
+                assert!(url.contains("/page/index.mu"));
+            }
+            _ => panic!("expected PageCached, got {cached:?}"),
+        }
+
         let event = events.try_recv().expect("expected event");
         match event {
             BrowseEvent::PageReceived { path, .. } => {
@@ -749,5 +1346,487 @@ mod tests {
         assert!(browser.handle_rrc_link("not_a_url").is_err());
         assert!(browser.handle_rrc_link("rrc://not_hex/general").is_err());
         assert!(browser.handle_rrc_link("rrc://aabb/general").is_err());
+    }
+
+    #[test]
+    fn browse_cache_put_and_get() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BrowseCache::new(tmp.path().to_path_buf());
+
+        cache.put("test:/page/index.mu", b"hello", 3600);
+        let data = cache
+            .get("test:/page/index.mu")
+            .expect("should find cached");
+        assert_eq!(data, b"hello");
+    }
+
+    #[test]
+    fn browse_cache_expired_entry_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BrowseCache::new(tmp.path().to_path_buf());
+
+        cache.put("test:/page/old.mu", b"old", 0);
+        assert!(cache.get("test:/page/old.mu").is_none());
+    }
+
+    #[test]
+    fn browse_cache_invalidate_removes_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BrowseCache::new(tmp.path().to_path_buf());
+
+        cache.put("test:/page/index.mu", b"data", 3600);
+        cache.invalidate("test:/page/index.mu");
+        assert!(cache.get("test:/page/index.mu").is_none());
+    }
+
+    #[test]
+    fn browse_cache_clean_expired_removes_stale() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BrowseCache::new(tmp.path().to_path_buf());
+
+        cache.put("test:/page/stale.mu", b"stale", 1);
+        cache.put("test:/page/fresh.mu", b"fresh", 3600);
+
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        cache.clean_expired();
+
+        assert!(cache.get("test:/page/stale.mu").is_none());
+        assert!(cache.get("test:/page/fresh.mu").is_some());
+    }
+
+    #[test]
+    fn browse_cache_ttl_zero_does_not_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BrowseCache::new(tmp.path().to_path_buf());
+
+        cache.put("test:/page/nocache.mu", b"data", 0);
+        assert!(cache.get("test:/page/nocache.mu").is_none());
+    }
+
+    #[test]
+    fn url_hash_is_deterministic() {
+        let h1 = BrowseCache::url_hash("test:/page/index.mu");
+        let h2 = BrowseCache::url_hash("test:/page/index.mu");
+        assert_eq!(h1, h2);
+        assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn url_hash_different_for_different_urls() {
+        let h1 = BrowseCache::url_hash("test:/page/a.mu");
+        let h2 = BrowseCache::url_hash("test:/page/b.mu");
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn history_push_and_back() {
+        let mut history = BrowserHistory::new();
+        let e1 = HistoryEntry {
+            dest_hash: [0x11; 16],
+            path: "/page/one.mu".into(),
+            request_data: None,
+        };
+        let e2 = HistoryEntry {
+            dest_hash: [0x22; 16],
+            path: "/page/two.mu".into(),
+            request_data: None,
+        };
+        history.push(e1.clone());
+        history.push(e2.clone());
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.pointer(), 2);
+
+        let back = history.back().unwrap();
+        assert_eq!(back.path, "/page/two.mu");
+        assert_eq!(history.pointer(), 1);
+
+        let back2 = history.back().unwrap();
+        assert_eq!(back2.path, "/page/one.mu");
+        assert_eq!(history.pointer(), 0);
+
+        assert!(history.back().is_none());
+    }
+
+    #[test]
+    fn history_forward() {
+        let mut history = BrowserHistory::new();
+        history.push(HistoryEntry {
+            dest_hash: [0x11; 16],
+            path: "/page/one.mu".into(),
+            request_data: None,
+        });
+        history.push(HistoryEntry {
+            dest_hash: [0x22; 16],
+            path: "/page/two.mu".into(),
+            request_data: None,
+        });
+
+        history.back();
+        history.back();
+        assert_eq!(history.pointer(), 0);
+
+        let fwd = history.forward().unwrap();
+        assert_eq!(fwd.path, "/page/one.mu");
+        let fwd2 = history.forward().unwrap();
+        assert_eq!(fwd2.path, "/page/two.mu");
+        assert!(history.forward().is_none());
+    }
+
+    #[test]
+    fn history_truncates_forward_on_push() {
+        let mut history = BrowserHistory::new();
+        history.push(HistoryEntry {
+            dest_hash: [0x11; 16],
+            path: "/page/one.mu".into(),
+            request_data: None,
+        });
+        history.push(HistoryEntry {
+            dest_hash: [0x22; 16],
+            path: "/page/two.mu".into(),
+            request_data: None,
+        });
+
+        history.back();
+        assert_eq!(history.pointer(), 1);
+
+        history.push(HistoryEntry {
+            dest_hash: [0x33; 16],
+            path: "/page/three.mu".into(),
+            request_data: None,
+        });
+
+        assert_eq!(history.len(), 2);
+        assert!(history.forward().is_none());
+        let back = history.back().unwrap();
+        assert_eq!(back.path, "/page/three.mu");
+    }
+
+    #[test]
+    fn history_guard_controls_write() {
+        let mut history = BrowserHistory::new();
+        assert!(history.should_write());
+
+        history.set_guard(HistoryGuard::Back);
+        assert!(!history.should_write());
+
+        history.reset_guard();
+        assert!(history.should_write());
+
+        history.set_guard(HistoryGuard::Reload);
+        assert!(!history.should_write());
+    }
+
+    #[test]
+    fn expand_shorthands_maps_correctly() {
+        assert_eq!(expand_shorthands("nnn"), "nomadnetwork.node");
+        assert_eq!(expand_shorthands("lxmf"), "lxmf.delivery");
+        assert_eq!(expand_shorthands("rrc"), "rrc.hub.session");
+        assert_eq!(expand_shorthands("unknown"), "unknown");
+    }
+
+    #[test]
+    fn handle_link_lxmf_dispatches_event() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+
+        let action = browser
+            .handle_link("lxmf@aabbccddeeff00112233445566778899")
+            .unwrap();
+
+        match action {
+            LinkAction::LxmfLink { dest_hash } => {
+                assert_eq!(
+                    dest_hash,
+                    hex::decode("aabbccddeeff00112233445566778899")
+                        .unwrap()
+                        .as_slice()
+                );
+            }
+            _ => panic!("expected LxmfLink action"),
+        }
+
+        let event = events.try_recv().expect("expected LxmfLinkReceived");
+        match event {
+            BrowseEvent::LxmfLinkReceived { dest_hash } => {
+                assert_eq!(
+                    dest_hash.as_slice(),
+                    hex::decode("aabbccddeeff00112233445566778899").unwrap()
+                );
+            }
+            _ => panic!("expected LxmfLinkReceived, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn handle_link_nnn_returns_nomadnet_node_action() {
+        let browser = NomadBrowser::new();
+        let _events = browser.events();
+
+        let action = browser
+            .handle_link("nnn@aabbccddeeff00112233445566778899")
+            .unwrap();
+        match action {
+            LinkAction::NomadNetNode { target } => {
+                assert_eq!(target, "aabbccddeeff00112233445566778899");
+            }
+            _ => panic!("expected NomadNetNode action"),
+        }
+    }
+
+    #[test]
+    fn handle_link_rrc_url_dispatches() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+
+        let action = browser
+            .handle_link("rrc://aabbccddeeff00112233445566778899/general")
+            .unwrap();
+        assert!(matches!(action, LinkAction::RrcLink));
+
+        let event = events.try_recv().expect("expected event");
+        assert!(matches!(event, BrowseEvent::RrcLinkReceived { .. }));
+    }
+
+    #[test]
+    fn handle_link_bare_hex_returns_nomadnet_node() {
+        let browser = NomadBrowser::new();
+        let _events = browser.events();
+
+        let action = browser
+            .handle_link("aabbccddeeff00112233445566778899:/page/index.mu")
+            .unwrap();
+        match action {
+            LinkAction::NomadNetNode { target } => {
+                assert!(target.contains("aabbccddeeff00112233445566778899"));
+            }
+            _ => panic!("expected NomadNetNode"),
+        }
+    }
+
+    #[test]
+    fn handle_link_partial_refresh_action() {
+        let browser = NomadBrowser::new();
+
+        {
+            let mut partials = browser.partials.lock().unwrap_or_else(|e| e.into_inner());
+            partials.partials.insert(
+                "hash1".to_string(),
+                PagePartial {
+                    partial_hash: "hash1".to_string(),
+                    partial_id: Some("p1".to_string()),
+                    url: "test:/page/sub.mu".to_string(),
+                    fields: None,
+                    refresh: Some(5.0),
+                    content: None,
+                    updated: None,
+                    failed: false,
+                },
+            );
+        }
+
+        let action = browser.handle_link("p:p1").unwrap();
+        match action {
+            LinkAction::RefreshPartials(hashes) => {
+                assert_eq!(hashes, vec!["hash1".to_string()]);
+            }
+            _ => panic!("expected RefreshPartials"),
+        }
+    }
+
+    #[test]
+    fn handle_link_lxmf_invalid_hex_returns_error() {
+        let browser = NomadBrowser::new();
+        assert!(browser.handle_link("lxmf@not_hex").is_err());
+    }
+
+    #[test]
+    fn handle_link_lxmf_wrong_length_returns_error() {
+        let browser = NomadBrowser::new();
+        assert!(browser.handle_link("lxmf@aabb").is_err());
+    }
+
+    #[test]
+    fn extract_cache_secs_from_micron_directive() {
+        let browser = NomadBrowser::new();
+        let _events = browser.events();
+
+        let secs = browser.extract_cache_secs(b"#!c=300\n> My Page\nSome content");
+        assert_eq!(secs, 300);
+
+        let default = browser.extract_cache_secs(b"> No cache directive");
+        assert_eq!(default, DEFAULT_CACHE_TIME_SECS);
+    }
+
+    #[test]
+    fn extract_cache_secs_zero() {
+        let browser = NomadBrowser::new();
+        let _events = browser.events();
+
+        let secs = browser.extract_cache_secs(b"#!c=0\n> Uncached page");
+        assert_eq!(secs, 0);
+    }
+
+    #[test]
+    fn partial_manager_register_and_stale() {
+        let mut mgr = PartialManager::new();
+
+        let blocks = vec![crate::micron_parser::MicronBlock::Partial {
+            url: "test:/page/sub.mu".to_string(),
+            refresh: Some(5.0),
+            fields: None,
+            partial_id: Some("p1".to_string()),
+        }];
+
+        mgr.register_from_blocks(&blocks);
+        assert_eq!(mgr.len(), 1);
+
+        let stale = mgr.stale_partials(0.0);
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].updated.is_none());
+    }
+
+    #[test]
+    fn partial_manager_not_stale_after_update() {
+        let mut mgr = PartialManager::new();
+
+        let blocks = vec![crate::micron_parser::MicronBlock::Partial {
+            url: "test:/page/sub.mu".to_string(),
+            refresh: Some(60.0),
+            fields: None,
+            partial_id: None,
+        }];
+
+        mgr.register_from_blocks(&blocks);
+
+        let hash = mgr.partials.keys().next().unwrap().clone();
+        mgr.mark_updated(&hash, b"content".to_vec(), 100.0);
+
+        let stale = mgr.stale_partials(120.0);
+        assert!(stale.is_empty(), "should not be stale within interval");
+
+        let stale = mgr.stale_partials(170.0);
+        assert_eq!(stale.len(), 1, "should be stale after interval");
+    }
+
+    #[test]
+    fn partial_manager_find_by_ids() {
+        let mut mgr = PartialManager::new();
+
+        let blocks = vec![
+            crate::micron_parser::MicronBlock::Partial {
+                url: "test:/page/a.mu".to_string(),
+                refresh: Some(5.0),
+                fields: None,
+                partial_id: Some("p1".to_string()),
+            },
+            crate::micron_parser::MicronBlock::Partial {
+                url: "test:/page/b.mu".to_string(),
+                refresh: Some(5.0),
+                fields: None,
+                partial_id: Some("p2".to_string()),
+            },
+        ];
+
+        mgr.register_from_blocks(&blocks);
+        assert_eq!(mgr.len(), 2);
+
+        let found = mgr.find_by_ids(&["p1"]);
+        assert_eq!(found.len(), 1);
+
+        let found = mgr.find_by_ids(&["p1", "p2"]);
+        assert_eq!(found.len(), 2);
+
+        let found = mgr.find_by_ids(&["p3"]);
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn partial_manager_clear() {
+        let mut mgr = PartialManager::new();
+        mgr.partials.insert(
+            "h".to_string(),
+            PagePartial {
+                partial_hash: "h".to_string(),
+                partial_id: None,
+                url: "test".to_string(),
+                fields: None,
+                refresh: None,
+                content: None,
+                updated: None,
+                failed: false,
+            },
+        );
+        assert_eq!(mgr.len(), 1);
+        mgr.clear();
+        assert!(mgr.is_empty());
+    }
+
+    #[test]
+    fn partial_manager_mark_failed() {
+        let mut mgr = PartialManager::new();
+        mgr.partials.insert(
+            "h".to_string(),
+            PagePartial {
+                partial_hash: "h".to_string(),
+                partial_id: None,
+                url: "test".to_string(),
+                fields: None,
+                refresh: Some(5.0),
+                content: None,
+                updated: None,
+                failed: false,
+            },
+        );
+        mgr.mark_failed("h");
+        assert!(mgr.partials["h"].failed);
+
+        let stale = mgr.stale_partials(0.0);
+        assert!(stale.is_empty(), "failed partials should not be stale");
+    }
+
+    #[test]
+    fn current_url_format() {
+        let url = NomadBrowser::current_url(&[0xaa; 16], "/page/index.mu");
+        assert_eq!(url, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:/page/index.mu");
+    }
+
+    #[test]
+    fn browser_history_back_emits_event() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+
+        browser.history.lock().unwrap().push(HistoryEntry {
+            dest_hash: [0x11; 16],
+            path: "/page/one.mu".into(),
+            request_data: None,
+        });
+        browser.history.lock().unwrap().push(HistoryEntry {
+            dest_hash: [0x22; 16],
+            path: "/page/two.mu".into(),
+            request_data: None,
+        });
+
+        let entry = browser.history_back().unwrap();
+        assert_eq!(entry.path, "/page/two.mu");
+
+        let event = events.try_recv().expect("expected HistoryNavigated");
+        match event {
+            BrowseEvent::HistoryNavigated { dest_hash, path } => {
+                assert_eq!(dest_hash, [0x22; 16]);
+                assert_eq!(path, "/page/two.mu");
+            }
+            _ => panic!("expected HistoryNavigated, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn browser_with_cache_dir_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let browser = NomadBrowser::with_cache_dir(tmp.path().to_path_buf());
+        let _events = browser.events();
+
+        browser.cache().put("test:/page/index.mu", b"cached", 3600);
+        let data = browser.cache().get("test:/page/index.mu").unwrap();
+        assert_eq!(data, b"cached");
     }
 }

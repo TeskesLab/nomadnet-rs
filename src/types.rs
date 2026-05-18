@@ -106,7 +106,39 @@ pub enum BrowseEvent {
         dest_name: Option<String>,
         room: Option<String>,
     },
+    LxmfLinkReceived {
+        dest_hash: [u8; 16],
+    },
+    PageCached {
+        url: String,
+    },
+    CacheMissed {
+        url: String,
+    },
+    HistoryNavigated {
+        dest_hash: [u8; 16],
+        path: String,
+    },
+    PartialReceived {
+        partial_hash: String,
+        content: Vec<u8>,
+    },
+    PartialFailed {
+        partial_hash: String,
+        error: String,
+    },
 }
+
+/// Default page cache time in seconds (12 hours).
+pub const DEFAULT_CACHE_TIME_SECS: u64 = 12 * 60 * 60;
+
+/// Shorthand mappings for NomadNet URL type prefixes.
+pub const SHORTHAND_NNN: &str = "nnn";
+pub const SHORTHAND_LXMF: &str = "lxmf";
+pub const SHORTHAND_RRC: &str = "rrc";
+pub const DEST_TYPE_NOMADNET_NODE: &str = "nomadnetwork.node";
+pub const DEST_TYPE_LXMF_DELIVERY: &str = "lxmf.delivery";
+pub const DEST_TYPE_RRC_HUB: &str = "rrc.hub.session";
 
 #[derive(Debug, thiserror::Error)]
 pub enum NomadError {
