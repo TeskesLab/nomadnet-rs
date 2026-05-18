@@ -34,7 +34,9 @@ jobs:
         run: cargo clippy --all-targets --features serve -- -D warnings
 
       - name: Checkout Python NomadNet for interop fixtures
-        run: git clone --depth 1 https://github.com/markqvist/NomadNet.git _nomadnet_python
+        run: |
+          git clone https://github.com/markqvist/NomadNet.git _nomadnet_python
+          git -C _nomadnet_python checkout 7e904ede5fed7cd41b6734cadaabc34ff2110a44
 
       - name: Regenerate interop fixtures
         run: python3 tests/integration/generate_fixtures.py --nomadnet-dir _nomadnet_python
@@ -44,6 +46,12 @@ jobs:
           if ! git diff --quiet -- tests/fixtures/; then
             echo "::error::Fixture drift detected — regenerate with python3 tests/integration/generate_fixtures.py"
             git diff --stat -- tests/fixtures/
+            exit 1
+          fi
+          untracked=$(git ls-files --others --exclude-standard -- tests/fixtures/)
+          if [ -n "$untracked" ]; then
+            echo "::error::Untracked fixture files detected:"
+            echo "$untracked"
             exit 1
           fi
 

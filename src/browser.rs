@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,9 +15,12 @@ use crate::types::{
 };
 
 struct PendingRequest {
+    request_id: [u8; 16],
     path: String,
     data: Vec<u8>,
 }
+
+type RequestMap = HashMap<[u8; 16], PendingRequest>;
 
 /// Expand NomadNet URL type shorthands to their full destination type names.
 ///
@@ -451,7 +454,7 @@ pub enum LinkAction {
 /// [`NomadBrowser::fetch`] to request a page, then listen on the events channel
 /// for the response.
 pub struct NomadBrowser {
-    pending: Arc<Mutex<HashMap<[u8; 16], VecDeque<PendingRequest>>>>,
+    pending: Arc<Mutex<HashMap<[u8; 16], RequestMap>>>,
     link_to_dest: Arc<Mutex<HashMap<[u8; 16], [u8; 16]>>>,
     dest_to_link: Arc<Mutex<HashMap<[u8; 16], [u8; 16]>>>,
     event_tx: Sender<BrowseEvent>,
@@ -613,13 +616,13 @@ impl NomadBrowser {
         };
         self.emit_event(event, "LinkEstablished");
 
-        let queued: Vec<(String, Vec<u8>)> = {
+        let queued: Vec<([u8; 16], String, Vec<u8>)> = {
             let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending
                 .get(&link_id.0)
                 .map(|q| {
-                    q.iter()
-                        .map(|req| (req.path.clone(), req.data.clone()))
+                    q.values()
+                        .map(|req| (req.request_id, req.path.clone(), req.data.clone()))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
@@ -638,7 +641,7 @@ impl NomadBrowser {
             return Ok(());
         };
 
-        for (path, data) in queued {
+        for (_rid, path, data) in queued {
             node.send_request(link_id.0, &path, &data)
                 .map_err(NomadError::from)?;
         }
@@ -646,7 +649,7 @@ impl NomadBrowser {
         Ok(())
     }
 
-    pub fn handle_response(&self, link_id: LinkId, _request_id: [u8; 16], data: Vec<u8>) {
+    pub fn handle_response(&self, link_id: LinkId, request_id: [u8; 16], data: Vec<u8>) {
         let dest_hash = {
             let link_to_dest = self.link_to_dest.lock().unwrap_or_else(|e| e.into_inner());
             link_to_dest.get(&link_id.0).copied()
@@ -669,9 +672,16 @@ impl NomadBrowser {
                 Some(q) => q,
                 None => return,
             };
-            let req = match queue.pop_front() {
+            let req = match queue.remove(&request_id) {
                 Some(r) => r,
-                None => return,
+                None => {
+                    debug!(
+                        "NomadBrowser: received response with unknown request_id={} on link_id={}",
+                        hex::encode(request_id),
+                        link_id
+                    );
+                    return;
+                }
             };
             if queue.is_empty() {
                 pending.remove(&link_id.0);
@@ -793,18 +803,22 @@ impl NomadBrowser {
         path: &str,
         data: &[u8],
     ) -> Result<(), NomadError> {
+        let mut request_id = [0u8; 16];
+        getrandom::fill(&mut request_id).unwrap();
+
         {
             let dest_to_link = self.dest_to_link.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(link_id) = dest_to_link.get(&dest_hash) {
                 {
                     let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    pending
-                        .entry(*link_id)
-                        .or_default()
-                        .push_back(PendingRequest {
+                    pending.entry(*link_id).or_default().insert(
+                        request_id,
+                        PendingRequest {
+                            request_id,
                             path: path.to_string(),
                             data: data.to_vec(),
-                        });
+                        },
+                    );
                 }
                 return node
                     .send_request(*link_id, path, data)
@@ -828,13 +842,14 @@ impl NomadBrowser {
 
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending
-                .entry(link_id)
-                .or_default()
-                .push_back(PendingRequest {
+            pending.entry(link_id).or_default().insert(
+                request_id,
+                PendingRequest {
+                    request_id,
                     path: path.to_string(),
                     data: data.to_vec(),
-                });
+                },
+            );
         }
 
         Ok(())
@@ -994,12 +1009,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_consumes_oldest_pending_path() {
+    fn response_matches_by_request_id() {
         let browser = NomadBrowser::new();
         let mut events = browser.events();
 
         let link_id = [0x11; 16];
         let dest_hash = [0x22; 16];
+        let req_id_1 = [0x01; 16];
+        let req_id_2 = [0x02; 16];
 
         browser
             .link_to_dest
@@ -1012,19 +1029,27 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 link_id,
-                VecDeque::from([
-                    PendingRequest {
-                        path: "/page/first.mu".to_string(),
-                        data: Vec::new(),
-                    },
-                    PendingRequest {
-                        path: "/page/second.mu".to_string(),
-                        data: Vec::new(),
-                    },
+                HashMap::from([
+                    (
+                        req_id_1,
+                        PendingRequest {
+                            request_id: req_id_1,
+                            path: "/page/first.mu".to_string(),
+                            data: Vec::new(),
+                        },
+                    ),
+                    (
+                        req_id_2,
+                        PendingRequest {
+                            request_id: req_id_2,
+                            path: "/page/second.mu".to_string(),
+                            data: Vec::new(),
+                        },
+                    ),
                 ]),
             );
 
-        browser.handle_response(LinkId(link_id), [0u8; 16], b"ok".to_vec());
+        browser.handle_response(LinkId(link_id), req_id_1, b"ok".to_vec());
 
         let first_event = events.try_recv().expect("expected event");
         match first_event {
@@ -1040,7 +1065,7 @@ mod tests {
         let pending = browser.pending.lock().unwrap_or_else(|e| e.into_inner());
         let queue = pending.get(&link_id).expect("queue should still exist");
         assert_eq!(queue.len(), 1);
-        assert_eq!(queue.front().unwrap().path, "/page/second.mu");
+        assert!(queue.contains_key(&req_id_2));
     }
 
     #[test]
@@ -1067,10 +1092,14 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 link_id,
-                VecDeque::from([PendingRequest {
-                    path: "/page/index.mu".to_string(),
-                    data: Vec::new(),
-                }]),
+                HashMap::from([(
+                    [0x01; 16],
+                    PendingRequest {
+                        request_id: [0x01; 16],
+                        path: "/page/index.mu".to_string(),
+                        data: Vec::new(),
+                    },
+                )]),
             );
 
         browser.handle_link_closed(LinkId(link_id), Some("test".to_string()));
@@ -1232,13 +1261,17 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 link_id.0,
-                VecDeque::from([PendingRequest {
-                    path: "/file/readme.txt".to_string(),
-                    data: Vec::new(),
-                }]),
+                HashMap::from([(
+                    [0x01; 16],
+                    PendingRequest {
+                        request_id: [0x01; 16],
+                        path: "/file/readme.txt".to_string(),
+                        data: Vec::new(),
+                    },
+                )]),
             );
 
-        browser.handle_response(link_id, [0u8; 16], b"file content".to_vec());
+        browser.handle_response(link_id, [0x01; 16], b"file content".to_vec());
 
         let event = events.try_recv().expect("expected event");
         match event {
@@ -1268,13 +1301,17 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .insert(
                 link_id.0,
-                VecDeque::from([PendingRequest {
-                    path: "/page/index.mu".to_string(),
-                    data: Vec::new(),
-                }]),
+                HashMap::from([(
+                    [0x01; 16],
+                    PendingRequest {
+                        request_id: [0x01; 16],
+                        path: "/page/index.mu".to_string(),
+                        data: Vec::new(),
+                    },
+                )]),
             );
 
-        browser.handle_response(link_id, [0u8; 16], b"page content".to_vec());
+        browser.handle_response(link_id, [0x01; 16], b"page content".to_vec());
 
         let cached = events.try_recv().expect("expected cached event");
         match cached {
@@ -1859,10 +1896,14 @@ mod tests {
             .unwrap()
             .entry(link_id.0)
             .or_default()
-            .push_back(PendingRequest {
-                path: "/page/first.mu".to_string(),
-                data: Vec::new(),
-            });
+            .insert(
+                [0x01; 16],
+                PendingRequest {
+                    request_id: [0x01; 16],
+                    path: "/page/first.mu".to_string(),
+                    data: Vec::new(),
+                },
+            );
 
         browser
             .history
@@ -1871,7 +1912,7 @@ mod tests {
             .set_guard(HistoryGuard::Back);
         assert!(!browser.history.lock().unwrap().should_write());
 
-        browser.handle_response(link_id, [0u8; 16], b"content".to_vec());
+        browser.handle_response(link_id, [0x01; 16], b"content".to_vec());
 
         drain_events(&mut events);
 
@@ -1883,11 +1924,15 @@ mod tests {
             .unwrap()
             .entry(link_id.0)
             .or_default()
-            .push_back(PendingRequest {
-                path: "/page/second.mu".to_string(),
-                data: vec![1, 2, 3],
-            });
-        browser.handle_response(link_id, [0u8; 16], b"content2".to_vec());
+            .insert(
+                [0x02; 16],
+                PendingRequest {
+                    request_id: [0x02; 16],
+                    path: "/page/second.mu".to_string(),
+                    data: vec![1, 2, 3],
+                },
+            );
+        browser.handle_response(link_id, [0x02; 16], b"content2".to_vec());
 
         drain_events(&mut events);
 
