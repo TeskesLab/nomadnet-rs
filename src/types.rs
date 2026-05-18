@@ -28,6 +28,7 @@ pub struct DirectoryEntry {
     pub node_name: Option<String>,
     pub hops: u8,
     pub last_seen: f64,
+    pub trust_level: TrustLevel,
 }
 
 /// Trust level for a known peer.
@@ -56,6 +57,7 @@ pub struct PeerEntry {
     pub preferred_delivery: DeliveryMethod,
     pub identify_on_connect: bool,
     pub sort_rank: Option<i32>,
+    pub identity_hash: Option<[u8; 16]>,
 }
 
 /// The kind of announce in the stream.
@@ -127,6 +129,14 @@ pub enum BrowseEvent {
     PartialFailed {
         partial_hash: String,
         error: String,
+    },
+    TransferProgress {
+        dest_hash: [u8; 16],
+        path: String,
+        progress: f64,
+        data_size: Option<u64>,
+        transfer_size: Option<u64>,
+        speed_bps: Option<f64>,
     },
 }
 

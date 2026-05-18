@@ -82,12 +82,20 @@ impl NomadDirectory {
             entry.hops = announced.hops;
             entry.last_seen = announced.received_at;
         } else {
+            let associated_peer = associated_lxmf_dest_hash(&announced.identity_hash.0);
+            let trust = if self.trust_level(&associated_peer, None) == TrustLevel::Trusted {
+                TrustLevel::Trusted
+            } else {
+                TrustLevel::Unknown
+            };
+
             self.node_entries.push(DirectoryEntry {
                 dest_hash: announced.dest_hash.0,
                 identity_hash: announced.identity_hash.0,
-                node_name,
+                node_name: node_name.clone(),
                 hops: announced.hops,
                 last_seen: announced.received_at,
+                trust_level: trust,
             });
 
             if self.node_entries.len() > MAX_DIRECTORY_ENTRIES {
@@ -232,8 +240,36 @@ impl NomadDirectory {
         self.node_entries.is_empty()
     }
 
+    /// Save a peer entry and propagate its trust level to the associated node.
+    ///
+    /// If `entry.identity_hash` is set, the associated `nomadnetwork.node` entry's
+    /// trust level is updated to match. The `identity_hash` is validated: it must
+    /// be consistent with `source_hash` (i.e. `associated_lxmf_dest_hash(identity_hash)
+    /// == source_hash`), otherwise propagation is skipped.
+    ///
+    /// **Note**: Unlike Python NomadNet which uses `RNS.Identity.recall()` at runtime,
+    /// this implementation requires the caller to populate `PeerEntry.identity_hash`
+    /// when constructing the entry. If not set, trust propagation is skipped silently.
     pub fn remember(&mut self, entry: PeerEntry) {
-        self.peer_entries.insert(entry.source_hash, entry);
+        let trust_level = entry.trust_level;
+        let identity_hash = entry.identity_hash;
+        let source_hash = entry.source_hash;
+        self.peer_entries.insert(source_hash, entry);
+
+        if let Some(id_hash) = identity_hash {
+            let expected_source = associated_lxmf_dest_hash(&id_hash);
+            if expected_source != source_hash {
+                return;
+            }
+            let associated_node = associated_node_dest_hash(&id_hash);
+            if let Some(node_entry) = self
+                .node_entries
+                .iter_mut()
+                .find(|e| e.dest_hash == associated_node)
+            {
+                node_entry.trust_level = trust_level;
+            }
+        }
     }
 
     pub fn forget(&mut self, source_hash: &[u8; 16]) -> bool {
@@ -402,6 +438,10 @@ impl NomadDirectory {
                     Some(r) => ciborium::value::Value::Integer(CborInt::from(r)),
                     None => ciborium::value::Value::Null,
                 },
+                match &entry.identity_hash {
+                    Some(h) => ciborium::value::Value::Bytes(h.to_vec()),
+                    None => ciborium::value::Value::Null,
+                },
             ]));
         }
 
@@ -527,6 +567,14 @@ impl NomadDirectory {
                         }
                         _ => None,
                     });
+                    let identity_hash = fields.get(7).and_then(|v| match v {
+                        ciborium::value::Value::Bytes(b) if b.len() == 16 => {
+                            let mut h = [0u8; 16];
+                            h.copy_from_slice(b);
+                            Some(h)
+                        }
+                        _ => None,
+                    });
 
                     self.peer_entries.insert(
                         source_hash,
@@ -538,6 +586,7 @@ impl NomadDirectory {
                             preferred_delivery,
                             identify_on_connect: identify,
                             sort_rank,
+                            identity_hash,
                         },
                     );
                 }
@@ -619,6 +668,10 @@ pub fn is_nomadnet_announce(announced: &AnnouncedIdentity) -> bool {
 
 pub fn associated_lxmf_dest_hash(identity_hash: &[u8; 16]) -> [u8; 16] {
     destination_hash("lxmf", &["delivery"], Some(identity_hash))
+}
+
+pub fn associated_node_dest_hash(identity_hash: &[u8; 16]) -> [u8; 16] {
+    destination_hash("nomadnetwork", &["node"], Some(identity_hash))
 }
 
 #[cfg(test)]
@@ -942,6 +995,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(1),
+            identity_hash: None,
         });
 
         assert!(dir.is_known(&hash));
@@ -964,6 +1018,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
         assert!(dir.is_known(&hash));
         assert!(dir.forget(&hash));
@@ -991,6 +1046,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
         dir.remember(PeerEntry {
             source_hash: hash_b,
@@ -1000,6 +1056,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
 
         assert_eq!(dir.trust_level(&hash_b, Some("Bob")), TrustLevel::Warning);
@@ -1021,6 +1078,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
 
         assert_eq!(
@@ -1043,6 +1101,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
 
         assert_eq!(dir.display_name(&hash), Some("Hello World".to_string()));
@@ -1060,6 +1119,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
         assert_eq!(dir.simplest_display_str(&hash), "Alice");
     }
@@ -1076,6 +1136,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
         let s = dir.simplest_display_str(&hash);
         assert!(s.starts_with("Evil <"));
@@ -1105,6 +1166,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Propagated,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
         assert_eq!(dir2.preferred_delivery(&hash), DeliveryMethod::Propagated);
     }
@@ -1123,6 +1185,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: true,
             sort_rank: None,
+            identity_hash: None,
         });
         assert!(dir.should_identify_on_connect(&hash));
 
@@ -1141,6 +1204,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(1),
+            identity_hash: None,
         });
         dir.remember(PeerEntry {
             source_hash: [0xBB; 16],
@@ -1150,6 +1214,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Propagated,
             identify_on_connect: true,
             sort_rank: None,
+            identity_hash: None,
         });
 
         dir.add_node_announce([0xA1; 16], Some(b"NodeData".to_vec()), 100.0, false);
@@ -1214,6 +1279,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
         dir.remember(PeerEntry {
             source_hash: [0x02; 16],
@@ -1223,6 +1289,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            identity_hash: None,
         });
         dir.remember(PeerEntry {
             source_hash: [0x03; 16],
@@ -1232,6 +1299,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(0),
+            identity_hash: None,
         });
 
         let peers = dir.known_peers();
@@ -1253,7 +1321,119 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(42),
+            identity_hash: None,
         });
         assert_eq!(dir.sort_rank(&[0x99; 16]), Some(42));
+    }
+
+    #[test]
+    fn test_auto_trust_node_from_trusted_peer_on_announce() {
+        let identity_hash = [0xAA; 16];
+        let mut dir = NomadDirectory::new();
+
+        let peer_hash = associated_lxmf_dest_hash(&identity_hash);
+        dir.remember(PeerEntry {
+            source_hash: peer_hash,
+            display_name: Some("Alice".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: true,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+            identity_hash: Some(identity_hash),
+        });
+
+        let announced = make_announced(identity_hash, Some(b"TestNode".to_vec()));
+        dir.handle_announce(&announced);
+
+        let node_hash = associated_node_dest_hash(&identity_hash);
+        let node = dir.get_node(&node_hash).unwrap();
+        assert_eq!(node.trust_level, TrustLevel::Trusted);
+        assert_eq!(node.node_name.as_deref(), Some("TestNode"));
+    }
+
+    #[test]
+    fn test_no_auto_trust_when_peer_not_trusted() {
+        let identity_hash = [0xBB; 16];
+        let mut dir = NomadDirectory::new();
+
+        let peer_hash = associated_lxmf_dest_hash(&identity_hash);
+        dir.remember(PeerEntry {
+            source_hash: peer_hash,
+            display_name: Some("Bob".to_string()),
+            trust_level: TrustLevel::Unknown,
+            hosts_node: true,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+            identity_hash: None,
+        });
+
+        let announced = make_announced(identity_hash, Some(b"BobNode".to_vec()));
+        dir.handle_announce(&announced);
+
+        let node_hash = associated_node_dest_hash(&identity_hash);
+        let node = dir.get_node(&node_hash).unwrap();
+        assert_eq!(node.trust_level, TrustLevel::Unknown);
+    }
+
+    #[test]
+    fn test_remember_propagates_trust_to_existing_node() {
+        let identity_hash = [0xCC; 16];
+        let mut dir = NomadDirectory::new();
+
+        let announced = make_announced(identity_hash, Some(b"CarolNode".to_vec()));
+        dir.handle_announce(&announced);
+
+        let node_hash = associated_node_dest_hash(&identity_hash);
+        let node = dir.get_node(&node_hash).unwrap();
+        assert_eq!(node.trust_level, TrustLevel::Unknown);
+
+        let peer_hash = associated_lxmf_dest_hash(&identity_hash);
+        dir.remember(PeerEntry {
+            source_hash: peer_hash,
+            display_name: Some("Carol".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: true,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+            identity_hash: Some(identity_hash),
+        });
+
+        let node = dir.get_node(&node_hash).unwrap();
+        assert_eq!(node.trust_level, TrustLevel::Trusted);
+    }
+
+    #[test]
+    fn test_remember_no_propagation_without_identity_hash() {
+        let identity_hash = [0xDD; 16];
+        let mut dir = NomadDirectory::new();
+
+        let announced = make_announced(identity_hash, Some(b"DaveNode".to_vec()));
+        dir.handle_announce(&announced);
+
+        let node_hash = associated_node_dest_hash(&identity_hash);
+        assert_eq!(
+            dir.get_node(&node_hash).unwrap().trust_level,
+            TrustLevel::Unknown
+        );
+
+        let peer_hash = associated_lxmf_dest_hash(&identity_hash);
+        dir.remember(PeerEntry {
+            source_hash: peer_hash,
+            display_name: Some("Dave".to_string()),
+            trust_level: TrustLevel::Trusted,
+            hosts_node: true,
+            preferred_delivery: DeliveryMethod::Direct,
+            identify_on_connect: false,
+            sort_rank: None,
+            identity_hash: None,
+        });
+
+        assert_eq!(
+            dir.get_node(&node_hash).unwrap().trust_level,
+            TrustLevel::Unknown
+        );
     }
 }

@@ -77,7 +77,9 @@ pub use browser::{
     expand_shorthands, parse_url_fields, BrowseCache, BrowserHistory, HistoryEntry, HistoryGuard,
     NomadBrowser, PagePartial, ParsedUrlFields, PartialManager,
 };
-pub use directory::{associated_lxmf_dest_hash, is_nomadnet_announce, NomadDirectory};
+pub use directory::{
+    associated_lxmf_dest_hash, associated_node_dest_hash, is_nomadnet_announce, NomadDirectory,
+};
 pub use micron::{MicronBuilder, TableAlign};
 pub use micron_parser::{
     InlineSegment, MicronAlign, MicronBlock, MicronDocument, MicronParser, MicronStyle,

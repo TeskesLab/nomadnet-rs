@@ -453,6 +453,22 @@ pub enum LinkAction {
 /// Maintains link state and emits [`BrowseEvent`]s through a channel. Use
 /// [`NomadBrowser::fetch`] to request a page, then listen on the events channel
 /// for the response.
+struct TransferState {
+    progress_updated_at: Option<f64>,
+    previous_progress: f64,
+    speed_bps: Option<f64>,
+}
+
+impl Default for TransferState {
+    fn default() -> Self {
+        Self {
+            progress_updated_at: None,
+            previous_progress: 0.0,
+            speed_bps: None,
+        }
+    }
+}
+
 pub struct NomadBrowser {
     pending: Arc<Mutex<HashMap<[u8; 16], RequestMap>>>,
     link_to_dest: Arc<Mutex<HashMap<[u8; 16], [u8; 16]>>>,
@@ -462,6 +478,7 @@ pub struct NomadBrowser {
     cache: BrowseCache,
     history: Arc<Mutex<BrowserHistory>>,
     partials: Arc<Mutex<PartialManager>>,
+    transfer_states: Arc<Mutex<HashMap<[u8; 16], TransferState>>>,
 }
 
 impl NomadBrowser {
@@ -476,6 +493,7 @@ impl NomadBrowser {
             cache: BrowseCache::new(PathBuf::new()),
             history: Arc::new(Mutex::new(BrowserHistory::new())),
             partials: Arc::new(Mutex::new(PartialManager::new())),
+            transfer_states: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -758,6 +776,87 @@ impl NomadBrowser {
                 "PageReceived"
             },
         );
+        self.reset_transfer_progress(&link_id);
+    }
+
+    /// Handle a transfer progress update for an in-flight request.
+    ///
+    /// Calculates transfer speed with 0.5s throttling (matching Python NomadNet).
+    /// Progress state is tracked per-link. The `path` in the event is derived from
+    /// the first pending request on this link; if multiple requests share a link,
+    /// the path may not correspond to the specific transfer being tracked.
+    pub fn handle_transfer_progress(
+        &self,
+        link_id: LinkId,
+        progress: f64,
+        data_size: Option<u64>,
+        transfer_size: Option<u64>,
+    ) {
+        let dest_hash = {
+            let link_to_dest = self.link_to_dest.lock().unwrap_or_else(|e| e.into_inner());
+            link_to_dest.get(&link_id.0).copied()
+        };
+        let dest_hash = match dest_hash {
+            Some(dh) => dh,
+            None => return,
+        };
+
+        let req_path = {
+            let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .get(&link_id.0)
+                .and_then(|q| q.values().next().map(|r| r.path.clone()))
+        };
+        let path = req_path.unwrap_or_default();
+
+        let speed_bps = {
+            let mut states = self
+                .transfer_states
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let state = states.entry(link_id.0).or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+
+            if let Some(updated_at) = state.progress_updated_at {
+                if now > updated_at + 0.5 {
+                    let td = now - updated_at;
+                    let pd = progress - state.previous_progress;
+                    if let Some(ts) = transfer_size {
+                        let bd = pd * ts as f64;
+                        state.speed_bps = Some((bd / td) * 8.0);
+                    }
+                    state.previous_progress = progress;
+                    state.progress_updated_at = Some(now);
+                }
+            } else {
+                state.progress_updated_at = Some(now);
+                state.previous_progress = progress;
+            }
+            state.speed_bps
+        };
+
+        self.emit_event(
+            BrowseEvent::TransferProgress {
+                dest_hash,
+                path,
+                progress,
+                data_size,
+                transfer_size,
+                speed_bps,
+            },
+            "TransferProgress",
+        );
+    }
+
+    pub fn reset_transfer_progress(&self, link_id: &LinkId) {
+        let mut states = self
+            .transfer_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        states.remove(&link_id.0);
     }
 
     pub fn handle_link_closed(&self, link_id: LinkId, reason: Option<String>) {
@@ -775,6 +874,8 @@ impl NomadBrowser {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.remove(&link_id.0);
         }
+
+        self.reset_transfer_progress(&link_id);
 
         if let Some(dest_hash) = dest_hash {
             {
@@ -2169,5 +2270,77 @@ mod tests {
 
     fn drain_events(events: &mut Receiver<BrowseEvent>) {
         while events.try_recv().is_ok() {}
+    }
+
+    #[test]
+    fn transfer_progress_emits_event() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+        let link_id = LinkId([0x11; 16]);
+        let dest_hash = [0x22; 16];
+
+        browser
+            .link_to_dest
+            .lock()
+            .unwrap()
+            .insert(link_id.0, dest_hash);
+        browser
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                link_id.0,
+                HashMap::from([(
+                    [0x01; 16],
+                    PendingRequest {
+                        request_id: [0x01; 16],
+                        path: "/page/index.mu".to_string(),
+                        data: Vec::new(),
+                    },
+                )]),
+            );
+
+        browser.handle_transfer_progress(link_id, 0.5, Some(1024), Some(2048));
+
+        let event = events.try_recv().expect("expected TransferProgress event");
+        match event {
+            BrowseEvent::TransferProgress {
+                dest_hash: dh,
+                path,
+                progress,
+                data_size,
+                transfer_size,
+                ..
+            } => {
+                assert_eq!(dh, dest_hash);
+                assert_eq!(path, "/page/index.mu");
+                assert!((progress - 0.5).abs() < f64::EPSILON);
+                assert_eq!(data_size, Some(1024));
+                assert_eq!(transfer_size, Some(2048));
+            }
+            _ => panic!("expected TransferProgress, got {event:?}"),
+        }
+    }
+
+    #[test]
+    fn transfer_progress_ignores_unknown_link() {
+        let browser = NomadBrowser::new();
+        let mut events = browser.events();
+
+        browser.handle_transfer_progress(LinkId([0xFF; 16]), 0.5, None, None);
+
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn reset_transfer_progress_clears_state() {
+        let browser = NomadBrowser::new();
+        let link_id = LinkId([0x11; 16]);
+
+        browser.handle_transfer_progress(link_id, 0.5, None, None);
+        browser.reset_transfer_progress(&link_id);
+
+        let states = browser.transfer_states.lock().unwrap();
+        assert!(states.get(&link_id.0).is_none());
     }
 }
