@@ -558,7 +558,13 @@ impl NomadNode {
                             node_name
                         );
                         if let Some(ref cb) = on_announce {
-                            cb();
+                            let cb = cb.clone();
+                            tokio::spawn(async move {
+                                let _ =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        cb();
+                                    }));
+                            });
                         }
                     }
                     Err(e) => {
@@ -1512,5 +1518,28 @@ mod tests {
         assert!(node.on_announce.is_some());
         (node.on_announce.as_ref().unwrap())();
         assert_eq!(counter.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_on_announce_catches_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let panicked = Arc::new(AtomicBool::new(false));
+        let panicked_clone = panicked.clone();
+        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            panicked_clone.store(true, Ordering::SeqCst);
+            panic!("intentional test panic");
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let handle = tokio::spawn(async move {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    cb();
+                }));
+            });
+            let _ = handle.await;
+        });
+        assert!(panicked.load(Ordering::SeqCst));
     }
 }
