@@ -2,7 +2,7 @@
 
 Rust port of [NomadNet](https://github.com/markqvist/NomadNet) — a mesh-network node hosting and browsing library built on the Reticulum Network Stack (`rns-core`, `rns-crypto`, `rns-net` crates).
 
-This crate aims for **feature parity** with the Python NomadNet implementation at `https://github.com/markqvist/NomadNet`. When adding features, consult the Python source first and match its behavior. Local reference copy: `/mnt/ldata/Works/TeskesLab/ShadowLink/NomadNet`.
+This crate aims for **feature parity** with the Python NomadNet implementation at `https://github.com/markqvist/NomadNet`. When adding features, consult the Python source first and match its behavior.
 
 - **Repo**: `git.teske.zip/TeskesLabOrg/nomadnet-rs`
 - **MSRV**: Rust 1.75 — avoid APIs stabilized after that (e.g. no `trim_ascii`, use manual byte-level trim)
