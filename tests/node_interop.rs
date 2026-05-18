@@ -149,15 +149,15 @@ fn test_peer_settings_load_cbor() {
     );
     assert_eq!(
         settings.node_connects,
-        expected_ps["node_connects"].as_u64().unwrap() as u64
+        expected_ps["node_connects"].as_u64().unwrap()
     );
     assert_eq!(
         settings.served_page_requests,
-        expected_ps["served_page_requests"].as_u64().unwrap() as u64
+        expected_ps["served_page_requests"].as_u64().unwrap()
     );
     assert_eq!(
         settings.served_file_requests,
-        expected_ps["served_file_requests"].as_u64().unwrap() as u64
+        expected_ps["served_file_requests"].as_u64().unwrap()
     );
 }
 
