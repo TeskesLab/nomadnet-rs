@@ -52,10 +52,13 @@ src/
 
 Any new feature with a Python NomadNet equivalent **must** have an interop test:
 
-1. Add fixture generation to `tests/integration/generate_fixtures.py`
-2. Run `python3 tests/integration/generate_fixtures.py` (uses vendored `cbor.py` from the Python repo)
-3. Add test in `tests/<module>_interop.rs`
-4. Fixtures are checked into git — no Python needed at CI time
+ 1. Add fixture generation to `tests/integration/generate_fixtures.py`
+ 2. Run `python3 tests/integration/generate_fixtures.py` (uses vendored `cbor.py` from the Python repo)
+ 3. Add test in `tests/<module>_interop.rs`
+ 4. Fixtures are checked into git — CI regenerates and verifies they match
+
+CI clones the Python NomadNet repo, regenerates fixtures, and diffs against
+the checked-in versions. If they drift, CI fails.
 
 ```
 tests/

@@ -33,6 +33,24 @@ jobs:
       - name: Clippy (serve feature)
         run: cargo clippy --all-targets --features serve -- -D warnings
 
+      - name: Checkout Python NomadNet for interop fixtures
+        uses: actions/checkout@v4
+        with:
+          repository: markqvist/NomadNet
+          path: _nomadnet_python
+          ref: master
+
+      - name: Regenerate interop fixtures
+        run: python3 tests/integration/generate_fixtures.py --nomadnet-dir _nomadnet_python
+
+      - name: Verify fixtures match checked-in versions
+        run: |
+          if ! git diff --quiet -- tests/fixtures/; then
+            echo "::error::Fixture drift detected — regenerate with python3 tests/integration/generate_fixtures.py"
+            git diff --stat -- tests/fixtures/
+            exit 1
+          fi
+
       - name: Tests (default features)
         run: cargo test --all-targets --no-fail-fast
 

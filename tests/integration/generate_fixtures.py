@@ -16,25 +16,37 @@ import os
 import json
 import struct
 import hashlib
+import argparse
 import importlib.util
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
 NOMADNET_DIR = os.path.join(SCRIPT_DIR, "..", "..", "..", "NomadNet", "nomadnet")
 VENDOR_DIR = os.path.join(NOMADNET_DIR, "vendor")
 UTIL_PATH = os.path.join(NOMADNET_DIR, "util.py")
 
-sys.path.insert(0, VENDOR_DIR)
-import cbor
+cbor = None
+sanitize_name = None
+strip_modifiers = None
 
-spec = importlib.util.spec_from_file_location("util", UTIL_PATH)
-util_mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(util_mod)
-sanitize_name = util_mod.sanitize_name
-strip_modifiers = util_mod.strip_modifiers
+
+def _init_nomadnet_modules():
+    global cbor, sanitize_name, strip_modifiers
+    sys.path.insert(0, VENDOR_DIR)
+    import cbor as _cbor
+    cbor = _cbor
+    spec = importlib.util.spec_from_file_location("util", UTIL_PATH)
+    util_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(util_mod)
+    sanitize_name = util_mod.sanitize_name
+    strip_modifiers = util_mod.strip_modifiers
 
 def parse_args():
     import argparse
     p = argparse.ArgumentParser(description="Generate integration test fixtures")
+    p.add_argument("--nomadnet-dir",
+                   default=os.path.join(SCRIPT_DIR, "..", "..", "..", "NomadNet"),
+                   help="Path to the NomadNet Python repo root")
     p.add_argument("--output-dir", default=os.path.join(SCRIPT_DIR, "..", "fixtures"),
                    help="Output directory for fixtures")
     return p.parse_args()
@@ -432,7 +444,15 @@ def generate_util(out):
 
 # ─── Main ────────────────────────────────────────────────────────────────
 def main():
+    global NOMADNET_DIR, VENDOR_DIR, UTIL_PATH
     args = parse_args()
+
+    NOMADNET_DIR = os.path.join(os.path.abspath(args.nomadnet_dir), "nomadnet")
+    VENDOR_DIR = os.path.join(NOMADNET_DIR, "vendor")
+    UTIL_PATH = os.path.join(NOMADNET_DIR, "util.py")
+
+    _init_nomadnet_modules()
+
     out = args.output_dir
     print(f"Generating fixtures in {os.path.abspath(out)}")
 
