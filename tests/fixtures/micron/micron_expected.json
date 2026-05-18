@@ -1,0 +1,49 @@
+{
+  "blocks": [
+    {
+      "type": "heading",
+      "depth": 1,
+      "text": "Heading 1"
+    },
+    {
+      "type": "heading",
+      "depth": 2,
+      "text": "Heading 2"
+    },
+    {
+      "type": "heading",
+      "depth": 3,
+      "text": "Heading 3"
+    },
+    {
+      "type": "depth_reset"
+    },
+    {
+      "type": "text",
+      "segments": [
+        {
+          "text": "This is plain text."
+        }
+      ]
+    },
+    {
+      "type": "divider",
+      "char": "-"
+    },
+    {
+      "type": "text",
+      "has_formatting": true
+    },
+    {
+      "type": "table",
+      "rows": 3
+    },
+    {
+      "type": "literal",
+      "text": "This is literal mode: `!not bold`"
+    },
+    {
+      "type": "partial"
+    }
+  ]
+}

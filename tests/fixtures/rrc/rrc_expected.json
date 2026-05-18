@@ -1,0 +1,88 @@
+{
+  "src_hex": "aabbccddaabbccddaabbccddaabbccdd",
+  "hello": {
+    "type": 1,
+    "body_name": "nomadnet",
+    "body_ver": "0.1"
+  },
+  "welcome": {
+    "type": 2,
+    "hub_name": "TestHub",
+    "limits": {
+      "max_nick": 32,
+      "max_room": 64,
+      "max_msg": 350,
+      "max_rooms": 32,
+      "rate": 240
+    }
+  },
+  "join": {
+    "type": 10,
+    "room": "general",
+    "nick": "alice"
+  },
+  "joined": {
+    "type": 11,
+    "room": "general",
+    "nick": "alice"
+  },
+  "msg": {
+    "type": 20,
+    "room": "general",
+    "body": "Hello world!",
+    "nick": "alice"
+  },
+  "notice": {
+    "type": 21,
+    "room": "general",
+    "body": "alice joined the room"
+  },
+  "part": {
+    "type": 12,
+    "room": "general",
+    "nick": "alice"
+  },
+  "parted": {
+    "type": 13,
+    "room": "general",
+    "nick": "alice"
+  },
+  "ping": {
+    "type": 30
+  },
+  "pong": {
+    "type": 31
+  },
+  "error": {
+    "type": 40,
+    "body": "Room does not exist"
+  },
+  "history_count": 3,
+  "history_messages": [
+    "Hello from history!",
+    "alice joined general",
+    "Welcome to TestHub"
+  ],
+  "registry_hub_count": 2,
+  "registry_hubs": [
+    {
+      "name": "TestHub",
+      "rooms": [
+        "general",
+        "random"
+      ],
+      "parted_rooms": [
+        "dev"
+      ],
+      "nick": "alice"
+    },
+    {
+      "name": "OtherHub",
+      "rooms": [
+        "lobby"
+      ],
+      "parted_rooms": [],
+      "nick": null
+    }
+  ]
+}

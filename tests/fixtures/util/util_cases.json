@@ -1,0 +1,87 @@
+[
+  {
+    "input": null,
+    "sanitize": null,
+    "strip": null
+  },
+  {
+    "input": "",
+    "sanitize": "",
+    "strip": ""
+  },
+  {
+    "input": "   ",
+    "sanitize": "",
+    "strip": ""
+  },
+  {
+    "input": "Hello World",
+    "sanitize": "Hello World",
+    "strip": "Hello World"
+  },
+  {
+    "input": "Helló World́",
+    "sanitize": "Helló World",
+    "strip": "Hello World"
+  },
+  {
+    "input": "😀😁",
+    "sanitize": "",
+    "strip": "😀😁"
+  },
+  {
+    "input": "café",
+    "sanitize": "café",
+    "strip": "cafe"
+  },
+  {
+    "input": "Lucas Teske",
+    "sanitize": "Lucas Teske",
+    "strip": "Lucas Teske"
+  },
+  {
+    "input": "äöü",
+    "sanitize": "äöü",
+    "strip": "aou"
+  },
+  {
+    "input": "中文",
+    "sanitize": "中文",
+    "strip": "中文"
+  },
+  {
+    "input": "test‍♀",
+    "sanitize": "test",
+    "strip": "test♀"
+  },
+  {
+    "input": "é",
+    "sanitize": "é",
+    "strip": "é"
+  },
+  {
+    "input": "normal",
+    "sanitize": "normal",
+    "strip": "normal"
+  },
+  {
+    "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sanitize": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "strip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "input": "test\r\ntest",
+    "sanitize": "testtest",
+    "strip": "test\ntest"
+  },
+  {
+    "input": "\u0000null\u0000",
+    "sanitize": "null",
+    "strip": "null"
+  },
+  {
+    "input": "Z̵̧a̸̗ḽ̵g̸̡o̴̢",
+    "sanitize": "Zaḽgo",
+    "strip": "Zalgo"
+  }
+]

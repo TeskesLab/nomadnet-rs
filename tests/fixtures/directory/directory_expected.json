@@ -1,0 +1,50 @@
+{
+  "full_entry_count": 3,
+  "entries": [
+    {
+      "hash_hex": "aabbccddaabbccddaabbccddaabbccdd",
+      "name": "Alice",
+      "trust": 255,
+      "hosts_node": true,
+      "delivery": 1,
+      "identify": true,
+      "sort_rank": 0
+    },
+    {
+      "hash_hex": "11223344112233441122334411223344",
+      "name": "Bob",
+      "trust": 0,
+      "hosts_node": false,
+      "delivery": 2,
+      "identify": false,
+      "sort_rank": 5
+    },
+    {
+      "hash_hex": "55667788556677885566778855667788",
+      "name": null,
+      "trust": 2,
+      "hosts_node": false,
+      "delivery": null,
+      "identify": false,
+      "sort_rank": null
+    }
+  ],
+  "announce_count": 3,
+  "announces": [
+    {
+      "hash_hex": "aabbccddaabbccddaabbccddaabbccdd",
+      "kind": "node",
+      "data_hex": "416c696365204e6f6465"
+    },
+    {
+      "hash_hex": "11223344112233441122334411223344",
+      "kind": "peer",
+      "data_hex": "426f62"
+    },
+    {
+      "hash_hex": "55667788556677885566778855667788",
+      "kind": "pn",
+      "data_hex": ""
+    }
+  ]
+}

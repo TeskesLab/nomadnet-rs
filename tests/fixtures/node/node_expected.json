@@ -1,0 +1,13 @@
+{
+  "hash1_hex": "aabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccddaabbccdd",
+  "hash2_hex": "1122334411223344112233441122334411223344112233441122334411223344",
+  "peer_settings": {
+    "display_name": "TestPeer",
+    "announce_interval_secs": 600,
+    "last_announce": 1700000000.0,
+    "node_last_announce": null,
+    "node_connects": 42,
+    "served_page_requests": 100,
+    "served_file_requests": 50
+  }
+}
