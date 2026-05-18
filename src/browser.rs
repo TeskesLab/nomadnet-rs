@@ -886,10 +886,7 @@ impl NomadBrowser {
         };
         let trimmed = text.trim_start();
         if let Some(rest) = trimmed.strip_prefix("#!c=") {
-            let secs_str = rest
-                .split(['\n', '\r'])
-                .next()
-                .unwrap_or("");
+            let secs_str = rest.split(['\n', '\r']).next().unwrap_or("");
             if let Ok(secs) = secs_str.trim().parse::<u64>() {
                 return secs;
             }
