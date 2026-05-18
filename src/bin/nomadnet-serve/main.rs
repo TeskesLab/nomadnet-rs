@@ -533,7 +533,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             node_name: args.node_name.clone(),
             announce_interval_secs: args.announce_interval,
         };
-        let nn = NomadNode::new(node.clone(), config, &page_path_refs, &file_path_refs)?;
+        let nn = NomadNode::new(
+            node.clone(),
+            config,
+            &page_path_refs,
+            &file_path_refs,
+            Some(pages_dir.clone()),
+        )?;
         nn.start_announcing(node.clone(), cancel.clone())?;
         nn
     };

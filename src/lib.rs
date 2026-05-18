@@ -30,7 +30,7 @@
 //! };
 //!
 //! let paths = ["/page/index.mu", "/page/about.mu"];
-//! let nomad = NomadNode::new(node, config, &paths, &[])?;
+//! let nomad = NomadNode::new(node, config, &paths, &[], None)?;
 //! let cache = nomad.page_cache();
 //!
 //! // Populate pages from your async context

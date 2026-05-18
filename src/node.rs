@@ -222,15 +222,8 @@ fn build_404_page(path: &str, nomad_address: &str) -> Vec<u8> {
     page.build().into_bytes()
 }
 
-pub fn build_default_index(nomad_address: &str) -> Vec<u8> {
-    let mut page = MicronBuilder::new();
-    page.cache_directive(0);
-    page.heading(1, "NomadNet Node");
-    page.divider();
-    page.text("This node has not set up a default page yet.");
-    page.blank_line();
-    page.link("Test page", &format!("{nomad_address}:/page/test.mu"));
-    page.build().into_bytes()
+pub fn build_default_index(_nomad_address: &str) -> Vec<u8> {
+    b">Default Home Page\n\nThis node is serving pages, but the home page file (index.mu) was not found in the page storage directory. This is an auto-generated placeholder.\n\nIf you are the node operator, you can define your own home page by creating a file named `index.mu` in the page storage directory.\n".to_vec()
 }
 
 pub fn paginate_path(base_path: &str, page_num: usize) -> String {
@@ -327,6 +320,7 @@ pub struct NomadNode {
     announce_interval_secs: u64,
     page_cache: PageCache,
     file_cache: FileCache,
+    pages_dir: Option<PathBuf>,
 }
 
 impl NomadNode {
@@ -344,6 +338,7 @@ impl NomadNode {
         config: NodeConfig,
         paths: &[&str],
         file_paths: &[&str],
+        pages_dir: Option<PathBuf>,
     ) -> Result<Self, NomadError> {
         let identity = Identity::from_private_key(&config.identity_prv);
         let identity_hash_bytes = *identity.hash();
@@ -384,25 +379,32 @@ impl NomadNode {
 
         let page_cache = PageCache::new();
         let nomad_address = hex::encode(dest_hash);
+        let pages_dir_clone = pages_dir.clone();
 
         for path in paths {
             let cache = page_cache.clone();
             let path_owned = path.to_string();
             let nomad_addr = nomad_address.clone();
+            let pdir = pages_dir_clone.clone();
             node.register_request_handler(
                 path,
                 None,
-                move |link_id, req_path, data, _remote_identity| {
+                move |link_id, req_path, data, remote_identity| {
                     info!(
                         "NomadNode: request on link {:02x?} for path={} ({} bytes data)",
                         &link_id[..4],
                         req_path,
                         data.len()
                     );
-                    let page = cache.get(&path_owned).unwrap_or_else(|| {
-                        warn!("NomadNode: cache miss for {}, returning 404", path_owned);
-                        build_404_page(req_path, &nomad_addr)
-                    });
+                    let page = serve_page_inner(
+                        &path_owned,
+                        data,
+                        link_id,
+                        remote_identity,
+                        &cache,
+                        &nomad_addr,
+                        pdir.as_deref(),
+                    );
                     Some(page)
                 },
             )
@@ -489,6 +491,7 @@ impl NomadNode {
             announce_interval_secs: config.announce_interval_secs,
             page_cache,
             file_cache,
+            pages_dir,
         })
     }
 
@@ -579,82 +582,97 @@ impl NomadNode {
         &self,
         path: &str,
         data: &[u8],
-        link_id: &[u8],
-        remote_identity: Option<&[u8]>,
-        pages_dir: Option<&Path>,
+        link_id: [u8; 16],
+        remote_identity: Option<&([u8; 16], [u8; 64])>,
     ) -> Vec<u8> {
-        if let Some(dir) = pages_dir {
-            let file_path = dir.join(path.trim_start_matches('/'));
-            if file_path.exists() {
-                let metadata = match file_path.metadata() {
-                    Ok(m) => m,
-                    Err(_) => return self.cache_fallback(path),
-                };
+        serve_page_inner(
+            path,
+            data,
+            link_id,
+            remote_identity,
+            &self.page_cache,
+            &hex::encode(self.dest_hash),
+            self.pages_dir.as_deref(),
+        )
+    }
+
+    pub fn pages_dir(&self) -> Option<&Path> {
+        self.pages_dir.as_deref()
+    }
+}
+
+fn serve_page_inner(
+    path: &str,
+    data: &[u8],
+    link_id: [u8; 16],
+    remote_identity: Option<&([u8; 16], [u8; 64])>,
+    page_cache: &PageCache,
+    nomad_address: &str,
+    pages_dir: Option<&Path>,
+) -> Vec<u8> {
+    if let Some(dir) = pages_dir {
+        let stripped = path.trim_start_matches('/');
+        let file_path = dir.join(stripped);
+        if let Ok(canonical) = file_path.canonicalize() {
+            if let Ok(dir_canonical) = dir.canonicalize() {
+                if !canonical.starts_with(&dir_canonical) {
+                    warn!("NomadNode: path traversal blocked for {}", path);
+                    return build_404_page(path, nomad_address);
+                }
+            }
+            if let Ok(metadata) = canonical.metadata() {
                 if !metadata.is_dir() && is_executable(&metadata) {
-                    return self.run_cgi(&file_path, data, link_id, remote_identity);
+                    let remote_id_bytes = remote_identity.map(|(hash, _pub)| hash.as_slice());
+                    return run_cgi(&canonical, data, &link_id, remote_id_bytes, nomad_address);
                 }
             }
         }
-
-        let is_index = path == "/page/index.mu";
-        self.page_cache.get(path).unwrap_or_else(|| {
-            if is_index {
-                build_default_index(&hex::encode(self.dest_hash))
-            } else {
-                build_404_page(path, &hex::encode(self.dest_hash))
-            }
-        })
     }
 
-    fn cache_fallback(&self, path: &str) -> Vec<u8> {
-        let is_index = path == "/page/index.mu";
-        self.page_cache.get(path).unwrap_or_else(|| {
-            if is_index {
-                build_default_index(&hex::encode(self.dest_hash))
-            } else {
-                build_404_page(path, &hex::encode(self.dest_hash))
-            }
-        })
+    let is_index = path == "/page/index.mu";
+    page_cache.get(path).unwrap_or_else(|| {
+        if is_index {
+            build_default_index(nomad_address)
+        } else {
+            build_404_page(path, nomad_address)
+        }
+    })
+}
+
+fn run_cgi(
+    file_path: &Path,
+    data: &[u8],
+    link_id: &[u8],
+    remote_identity: Option<&[u8]>,
+    nomad_address: &str,
+) -> Vec<u8> {
+    let request_data = RequestData::from_bytes(data);
+    let mut env = request_data.to_env_map();
+
+    if let Ok(path_var) = std::env::var("PATH") {
+        env.insert("PATH".to_string(), path_var);
     }
 
-    /// Run an executable page as a CGI script.
-    ///
-    /// Environment variables:
-    /// - `link_id`: hex-encoded link ID (if non-empty)
-    /// - `remote_identity`: hex-encoded remote identity hash (if present)
-    /// - `field_*`: form field values from request data
-    /// - `var_*`: URL variable values from request data
-    fn run_cgi(
-        &self,
-        file_path: &Path,
-        data: &[u8],
-        link_id: &[u8],
-        remote_identity: Option<&[u8]>,
-    ) -> Vec<u8> {
-        let request_data = RequestData::from_bytes(data);
-        let mut env = request_data.to_env_map();
-
-        if !link_id.is_empty() {
-            env.insert("link_id".to_string(), hex::encode(link_id));
+    if !link_id.is_empty() {
+        env.insert("link_id".to_string(), hex::encode(link_id));
+    }
+    if let Some(identity) = remote_identity {
+        if identity.len() >= 32 {
+            env.insert("remote_identity".to_string(), hex::encode(&identity[..32]));
         }
-        if let Some(identity) = remote_identity {
-            if identity.len() >= 32 {
-                env.insert("remote_identity".to_string(), hex::encode(&identity[..32]));
-            }
-        }
+    }
 
-        match Command::new(file_path).env_clear().envs(&env).output() {
-            Ok(output) => output.stdout,
-            Err(e) => {
-                warn!(
-                    "NomadNode: CGI execution failed for {}: {e}",
-                    file_path.display()
-                );
-                build_404_page(
-                    &format!("(cgi error: {})", file_path.display()),
-                    &hex::encode(self.dest_hash),
-                )
-            }
+    match Command::new(file_path).env_clear().envs(&env).output() {
+        Ok(output) => output.stdout,
+        Err(e) => {
+            warn!(
+                "NomadNode: CGI execution failed for {}: {e}",
+                file_path.display()
+            );
+            build_404_page(
+                &format!("(cgi error: {})", file_path.display()),
+                nomad_address,
+            )
         }
     }
 }
@@ -1332,8 +1350,76 @@ mod tests {
         let cache = PageCache::new();
         cache.set("/page/hello.mu", b"> Hello".to_vec());
 
-        let result = cache.get("/page/hello.mu").unwrap();
+        let result = serve_page_inner(
+            "/page/hello.mu",
+            &[],
+            [0u8; 16],
+            None,
+            &cache,
+            "deadbeef",
+            None,
+        );
         assert!(result.starts_with(b"> Hello"));
+    }
+
+    #[test]
+    fn test_serve_page_returns_default_index_for_missing_index() {
+        let cache = PageCache::new();
+        let result = serve_page_inner(
+            "/page/index.mu",
+            &[],
+            [0u8; 16],
+            None,
+            &cache,
+            "deadbeef",
+            None,
+        );
+        assert!(
+            String::from_utf8_lossy(&result).contains("Default Home Page"),
+            "expected default index content, got: {:?}",
+            String::from_utf8_lossy(&result)
+        );
+    }
+
+    #[test]
+    fn test_serve_page_returns_404_for_missing_non_index() {
+        let cache = PageCache::new();
+        let result = serve_page_inner(
+            "/page/missing.mu",
+            &[],
+            [0u8; 16],
+            None,
+            &cache,
+            "deadbeef",
+            None,
+        );
+        assert!(
+            String::from_utf8_lossy(&result).contains("404"),
+            "expected 404 content, got: {:?}",
+            String::from_utf8_lossy(&result)
+        );
+    }
+
+    #[test]
+    fn test_path_traversal_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pages_dir = tmp.path().join("pages");
+        std::fs::create_dir_all(&pages_dir).unwrap();
+
+        let cache = PageCache::new();
+        let result = serve_page_inner(
+            "/page/../../../etc/passwd",
+            &[],
+            [0u8; 16],
+            None,
+            &cache,
+            "deadbeef",
+            Some(&pages_dir),
+        );
+        assert!(
+            !String::from_utf8_lossy(&result).contains("root:"),
+            "path traversal should be blocked"
+        );
     }
 
     #[test]
@@ -1377,6 +1463,9 @@ mod tests {
             let data = rmp_serde::to_vec(&map).unwrap();
 
             let mut env = RequestData::from_bytes(&data).to_env_map();
+            if let Ok(path_var) = std::env::var("PATH") {
+                env.insert("PATH".to_string(), path_var);
+            }
             env.insert("link_id".to_string(), hex::encode([0x22u8; 16]));
 
             let output = Command::new(&script)
