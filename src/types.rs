@@ -57,6 +57,7 @@ pub struct PeerEntry {
     pub preferred_delivery: DeliveryMethod,
     pub identify_on_connect: bool,
     pub sort_rank: Option<i32>,
+    pub notes: String,
     pub identity_hash: Option<[u8; 16]>,
 }
 
@@ -155,6 +156,9 @@ pub const DEST_TYPE_RRC_HUB: &str = "rrc.hub.session";
 pub enum NomadError {
     #[error("RNS send error")]
     SendFailed(#[from] rns_net::SendError),
+
+    #[error("Request data encoding failed")]
+    RequestDataEncoding(#[from] rmp_serde::encode::Error),
 
     #[error("No path to destination {0}")]
     NoPath(String),

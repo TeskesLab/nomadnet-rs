@@ -62,7 +62,7 @@ K_ROOM, K_BODY, K_NICK = 5, 6, 7
 T_HELLO, T_WELCOME = 1, 2
 T_JOIN, T_JOINED = 10, 11
 T_PART, T_PARTED = 12, 13
-T_MSG, T_NOTICE = 20, 21
+T_MSG, T_NOTICE, T_ACTION = 20, 21, 22
 T_PING, T_PONG = 30, 31
 T_ERROR = 40
 T_RESOURCE_ENVELOPE = 50
@@ -70,7 +70,7 @@ T_RESOURCE_ENVELOPE = 50
 B_HELLO_NAME, B_HELLO_VER, B_HELLO_CAPS = 0, 1, 2
 B_WELCOME_HUB, B_WELCOME_VER, B_WELCOME_CAPS, B_WELCOME_LIMITS = 0, 1, 2, 3
 L_MAX_NICK, L_MAX_ROOM, L_MAX_MSG, L_MAX_ROOMS, L_RATE = 0, 1, 2, 3, 4
-CAP_RESOURCE_ENVELOPE = 0
+CAP_RESOURCE_ENVELOPE, CAP_ACTION = 0, 1
 B_RES_ID, B_RES_KIND, B_RES_SIZE, B_RES_SHA256, B_RES_ENCODING = 0, 1, 2, 3, 4
 
 # ─── Directory Constants (matching Python Directory.py) ─────────────────
@@ -113,7 +113,7 @@ def generate_rrc(out):
     hello = make_envelope(T_HELLO, src, body={
         B_HELLO_NAME: "nomadnet",
         B_HELLO_VER: "0.1",
-        B_HELLO_CAPS: {CAP_RESOURCE_ENVELOPE: True},
+        B_HELLO_CAPS: {CAP_RESOURCE_ENVELOPE: True, CAP_ACTION: True},
     })
     write_file(os.path.join(rrc_dir, "rrc_hello.cbor"), cbor_encode(hello))
 
@@ -121,7 +121,7 @@ def generate_rrc(out):
     welcome = make_envelope(T_WELCOME, src, body={
         B_WELCOME_HUB: "TestHub",
         B_WELCOME_VER: "0.1",
-        B_WELCOME_CAPS: {CAP_RESOURCE_ENVELOPE: True},
+        B_WELCOME_CAPS: {CAP_RESOURCE_ENVELOPE: True, CAP_ACTION: True},
         B_WELCOME_LIMITS: {
             L_MAX_NICK: 32,
             L_MAX_ROOM: 64,
@@ -137,23 +137,29 @@ def generate_rrc(out):
     write_file(os.path.join(rrc_dir, "rrc_join.cbor"), cbor_encode(join))
 
     # JOINED (server confirmation)
-    joined = make_envelope(T_JOINED, src, room="general", nick="alice")
+    joined = make_envelope(T_JOINED, src, room="general", body=[src], nick="alice")
     write_file(os.path.join(rrc_dir, "rrc_joined.cbor"), cbor_encode(joined))
 
     # MSG
     msg = make_envelope(T_MSG, src, room="general", body="Hello world!", nick="alice")
     write_file(os.path.join(rrc_dir, "rrc_msg.cbor"), cbor_encode(msg))
 
+    action = make_envelope(T_ACTION, src, room="general", body="waves hello", nick="alice")
+    write_file(os.path.join(rrc_dir, "rrc_action.cbor"), cbor_encode(action))
+
     # NOTICE
     notice = make_envelope(T_NOTICE, src, room="general", body="alice joined the room")
     write_file(os.path.join(rrc_dir, "rrc_notice.cbor"), cbor_encode(notice))
+
+    motd_notice = make_envelope(T_NOTICE, src, body="Welcome to TestHub")
+    write_file(os.path.join(rrc_dir, "rrc_motd_notice.cbor"), cbor_encode(motd_notice))
 
     # PART
     part = make_envelope(T_PART, src, room="general", nick="alice")
     write_file(os.path.join(rrc_dir, "rrc_part.cbor"), cbor_encode(part))
 
     # PARTED
-    parted = make_envelope(T_PARTED, src, room="general", nick="alice")
+    parted = make_envelope(T_PARTED, src, room="general", body=[src], nick="alice")
     write_file(os.path.join(rrc_dir, "rrc_parted.cbor"), cbor_encode(parted))
 
     # PING
@@ -179,6 +185,17 @@ def generate_rrc(out):
         B_RES_ENCODING: "utf-8",
     })
     write_file(os.path.join(rrc_dir, "rrc_resource_envelope.cbor"), cbor_encode(res_env))
+
+    motd_data = b"Welcome from resource"
+    motd_res_env = make_envelope(T_RESOURCE_ENVELOPE, src, body={
+        B_RES_ID: b"\x02" * 16,
+        B_RES_KIND: "motd",
+        B_RES_SIZE: len(motd_data),
+        B_RES_SHA256: hashlib.sha256(motd_data).digest(),
+        B_RES_ENCODING: "utf-8",
+    })
+    write_file(os.path.join(rrc_dir, "rrc_motd_resource_envelope.cbor"), cbor_encode(motd_res_env))
+    write_file(os.path.join(rrc_dir, "rrc_motd_resource.bin"), motd_data)
 
     # History log: 3 concatenated CBOR entries
     h1 = {"k": "msg", "s": src, "n": "alice", "t": "Hello from history!", "ts": 1700000001000, "m": False}
@@ -232,7 +249,9 @@ def generate_rrc(out):
         "join": {"type": T_JOIN, "room": "general", "nick": "alice"},
         "joined": {"type": T_JOINED, "room": "general", "nick": "alice"},
         "msg": {"type": T_MSG, "room": "general", "body": "Hello world!", "nick": "alice"},
+        "action": {"type": T_ACTION, "room": "general", "body": "waves hello", "nick": "alice"},
         "notice": {"type": T_NOTICE, "room": "general", "body": "alice joined the room"},
+        "motd": {"type": T_NOTICE, "body": "Welcome to TestHub"},
         "part": {"type": T_PART, "room": "general", "nick": "alice"},
         "parted": {"type": T_PARTED, "room": "general", "nick": "alice"},
         "ping": {"type": T_PING},
@@ -280,9 +299,9 @@ def generate_directory(out):
     # Full directory with multiple entries and announce stream
     directory = {
         "entry_list": [
-            (hash1, "Alice", TRUSTED, True, DIRECT, True, 0),
-            (hash2, "Bob", WARNING, False, PROPAGATED, False, 5),
-            (hash3, None, UNKNOWN, False, None, False, None),
+            (hash1, "Alice", TRUSTED, True, DIRECT, True, 0, "Met at the mesh meetup"),
+            (hash2, "Bob", WARNING, False, PROPAGATED, False, 5, ""),
+            (hash3, None, UNKNOWN, False, None, False, None, "Relay operator"),
         ],
         "announce_stream": [
             (1700000001.0, hash1, b"Alice Node", "node"),
@@ -302,9 +321,9 @@ def generate_directory(out):
     expected = {
         "full_entry_count": 3,
         "entries": [
-            {"hash_hex": hash1.hex(), "name": "Alice", "trust": TRUSTED, "hosts_node": True, "delivery": DIRECT, "identify": True, "sort_rank": 0},
-            {"hash_hex": hash2.hex(), "name": "Bob", "trust": WARNING, "hosts_node": False, "delivery": PROPAGATED, "identify": False, "sort_rank": 5},
-            {"hash_hex": hash3.hex(), "name": None, "trust": UNKNOWN, "hosts_node": False, "delivery": None, "identify": False, "sort_rank": None},
+            {"hash_hex": hash1.hex(), "name": "Alice", "trust": TRUSTED, "hosts_node": True, "delivery": DIRECT, "identify": True, "sort_rank": 0, "notes": "Met at the mesh meetup"},
+            {"hash_hex": hash2.hex(), "name": "Bob", "trust": WARNING, "hosts_node": False, "delivery": PROPAGATED, "identify": False, "sort_rank": 5, "notes": ""},
+            {"hash_hex": hash3.hex(), "name": None, "trust": UNKNOWN, "hosts_node": False, "delivery": None, "identify": False, "sort_rank": None, "notes": "Relay operator"},
         ],
         "announce_count": 3,
         "announces": [
@@ -358,6 +377,32 @@ def generate_node(out):
     write_file(os.path.join(n_dir, "node_expected.json"), json.dumps(expected, indent=2))
 
 
+def generate_browser(out):
+    b_dir = os.path.join(out, "browser")
+    cases = [
+        "abc123:/page/index.mu",
+        "abc123:/page/index.mu`name=Alice|age=30",
+        "abc123:/page/index.mu`invalid|name=Bob",
+        "abc123:/page/index.mu`empty=|=value|equals=a=b|missing|name=Bob",
+        "abc123:/page/index.mu`name=Bob`extra",
+    ]
+    results = []
+    for url in cases:
+        components = url.split("`")
+        parsed_url = url
+        fields = []
+        if len(components) == 2:
+            parsed_url = components[0]
+            for entry in components[1].split("|"):
+                if "=" in entry:
+                    pair = entry.split("=")
+                    if len(pair) == 2:
+                        fields.append(["var_" + str(pair[0]), str(pair[1])])
+        results.append({"input": url, "url": parsed_url, "fields": fields})
+    write_file(os.path.join(b_dir, "browser_url_fields.json"),
+               json.dumps(results, indent=2))
+
+
 # ─── Micron Fixtures ────────────────────────────────────────────────────
 def generate_micron(out):
     m_dir = os.path.join(out, "micron")
@@ -407,6 +452,34 @@ This is literal mode: `!not bold`
         ]
     }
     write_file(os.path.join(m_dir, "micron_expected.json"), json.dumps(expected, indent=2))
+
+    anchor_doc = """`:intro
+Welcome
+> First `!Section`
+Before `:target inline
+`:target Duplicate ignored
+> Café & More
+`t
+Name | Value
+--- | ---
+one | 1
+two | 2
+`t
+> After Table
+"""
+    write_file(os.path.join(m_dir, "micron_anchors.mu"), anchor_doc)
+    anchor_expected = {
+        "anchors": {
+            "intro": 0,
+            "first-section": 1,
+            "target": 2,
+            "caf-more": 4,
+            "after-table": 11,
+        },
+        "header_rows": [1, 4, 11],
+    }
+    write_file(os.path.join(m_dir, "micron_anchors_expected.json"),
+               json.dumps(anchor_expected, indent=2))
 
 
 # ─── Util Fixtures ───────────────────────────────────────────────────────
@@ -463,6 +536,7 @@ def main():
     generate_rrc(out)
     generate_directory(out)
     generate_node(out)
+    generate_browser(out)
     generate_micron(out)
     generate_util(out)
 

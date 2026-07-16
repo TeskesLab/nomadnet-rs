@@ -8,7 +8,8 @@
       "hosts_node": true,
       "delivery": 1,
       "identify": true,
-      "sort_rank": 0
+      "sort_rank": 0,
+      "notes": "Met at the mesh meetup"
     },
     {
       "hash_hex": "11223344112233441122334411223344",
@@ -17,7 +18,8 @@
       "hosts_node": false,
       "delivery": 2,
       "identify": false,
-      "sort_rank": 5
+      "sort_rank": 5,
+      "notes": ""
     },
     {
       "hash_hex": "55667788556677885566778855667788",
@@ -26,7 +28,8 @@
       "hosts_node": false,
       "delivery": null,
       "identify": false,
-      "sort_rank": null
+      "sort_rank": null,
+      "notes": "Relay operator"
     }
   ],
   "announce_count": 3,

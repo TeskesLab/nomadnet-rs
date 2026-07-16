@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use ciborium::value::Value;
 use nomadnet_rs::rrc::{
-    decode_envelope, encode_envelope, RRCHubState, RRCManager, B_HELLO_NAME, B_HELLO_VER,
-    B_RES_ENCODING, B_RES_ID, B_RES_KIND, B_RES_SHA256, B_RES_SIZE, B_WELCOME_HUB,
-    B_WELCOME_LIMITS, K_BODY, K_ID, K_NICK, K_ROOM, K_SRC, K_T, K_V, L_MAX_MSG_BODY_BYTES,
-    L_MAX_NICK_BYTES, L_MAX_ROOMS_PER_SESSION, L_RATE_LIMIT_MSGS_PER_MINUTE, T_ERROR, T_HELLO,
-    T_JOIN, T_JOINED, T_MSG, T_NOTICE, T_PART, T_PARTED, T_PING, T_PONG, T_RESOURCE_ENVELOPE,
-    T_WELCOME,
+    decode_envelope, encode_envelope, RRCHubState, RRCManager, B_HELLO_CAPS, B_HELLO_NAME,
+    B_HELLO_VER, B_RES_ENCODING, B_RES_ID, B_RES_KIND, B_RES_SHA256, B_RES_SIZE, B_WELCOME_CAPS,
+    B_WELCOME_HUB, B_WELCOME_LIMITS, CAP_ACTION, CAP_RESOURCE_ENVELOPE, K_BODY, K_ID, K_NICK,
+    K_ROOM, K_SRC, K_T, K_V, L_MAX_MSG_BODY_BYTES, L_MAX_NICK_BYTES, L_MAX_ROOMS_PER_SESSION,
+    L_RATE_LIMIT_MSGS_PER_MINUTE, T_ACTION, T_ERROR, T_HELLO, T_JOIN, T_JOINED, T_MSG, T_NOTICE,
+    T_PART, T_PARTED, T_PING, T_PONG, T_RESOURCE_ENVELOPE, T_WELCOME,
 };
 use nomadnet_rs::RrcEvent;
 
@@ -62,6 +62,13 @@ fn get_text(v: &Value, key: u64) -> Option<String> {
     }
 }
 
+fn get_bool(v: &Value, key: u64) -> Option<bool> {
+    match map_get(v, key) {
+        Some(Value::Bool(value)) => Some(*value),
+        _ => None,
+    }
+}
+
 fn make_test_hub() -> RRCHubState {
     let nickname_fn: Arc<dyn Fn() -> Option<String> + Send + Sync> =
         Arc::new(|| Some("testnick".to_string()));
@@ -90,6 +97,21 @@ fn test_decode_python_hello_envelope() {
 }
 
 #[test]
+fn test_python_and_rust_hello_advertise_action_capability() {
+    let python = decode_envelope(&load_fixture("rrc_hello.cbor")).unwrap();
+    let python_body = map_get(&python, K_BODY).unwrap();
+    let python_caps = map_get(python_body, B_HELLO_CAPS).unwrap();
+    assert_eq!(get_bool(python_caps, CAP_RESOURCE_ENVELOPE), Some(true));
+    assert_eq!(get_bool(python_caps, CAP_ACTION), Some(true));
+
+    let rust = decode_envelope(&make_test_hub().build_hello()).unwrap();
+    let rust_body = map_get(&rust, K_BODY).unwrap();
+    let rust_caps = map_get(rust_body, B_HELLO_CAPS).unwrap();
+    assert_eq!(get_bool(rust_caps, CAP_RESOURCE_ENVELOPE), Some(true));
+    assert_eq!(get_bool(rust_caps, CAP_ACTION), Some(true));
+}
+
+#[test]
 fn test_decode_python_welcome_envelope() {
     let data = load_fixture("rrc_welcome.cbor");
     let env = decode_envelope(&data).expect("failed to decode Python CBOR welcome");
@@ -104,6 +126,9 @@ fn test_decode_python_welcome_envelope() {
     assert_eq!(get_int(limits, L_MAX_MSG_BODY_BYTES), Some(350));
     assert_eq!(get_int(limits, L_MAX_ROOMS_PER_SESSION), Some(32));
     assert_eq!(get_int(limits, L_RATE_LIMIT_MSGS_PER_MINUTE), Some(240));
+    let caps = map_get(body, B_WELCOME_CAPS).expect("missing capabilities");
+    assert_eq!(get_bool(caps, CAP_RESOURCE_ENVELOPE), Some(true));
+    assert_eq!(get_bool(caps, CAP_ACTION), Some(true));
 }
 
 #[test]
@@ -138,6 +163,38 @@ fn test_decode_python_msg_envelope() {
 }
 
 #[test]
+fn test_python_action_interoperability() {
+    let data = load_fixture("rrc_action.cbor");
+    let env = decode_envelope(&data).expect("failed to decode action");
+    assert_eq!(get_int(&env, K_T), Some(T_ACTION as i128));
+    assert_eq!(get_text(&env, K_ROOM).as_deref(), Some("general"));
+    assert_eq!(get_text(&env, K_BODY).as_deref(), Some("waves hello"));
+    assert_eq!(get_text(&env, K_NICK).as_deref(), Some("alice"));
+
+    let mut hub = make_test_hub();
+    hub.add_room("general");
+    let events = hub.handle_packet(&data);
+    match events.as_slice() {
+        [RrcEvent::Action {
+            room, nick, text, ..
+        }] => {
+            assert_eq!(room.as_deref(), Some("general"));
+            assert_eq!(nick.as_deref(), Some("alice"));
+            assert_eq!(text, "waves hello");
+        }
+        other => panic!("expected one Action event, got {other:?}"),
+    }
+    assert_eq!(hub.get_messages("general")[0].kind, "action");
+
+    let encoded = hub.build_action("general", "waves back").unwrap();
+    let built = decode_envelope(&encoded).unwrap();
+    assert_eq!(get_int(&built, K_T), Some(T_ACTION as i128));
+    assert_eq!(get_text(&built, K_BODY).as_deref(), Some("waves back"));
+    assert_eq!(hub.get_messages("general").last().unwrap().kind, "action");
+    assert!(hub.build_action("general", "   ").is_err());
+}
+
+#[test]
 fn test_decode_python_notice_envelope() {
     let data = load_fixture("rrc_notice.cbor");
     let env = decode_envelope(&data).expect("failed to decode notice");
@@ -148,6 +205,21 @@ fn test_decode_python_notice_envelope() {
         get_text(&env, K_BODY).as_deref(),
         Some("alice joined the room")
     );
+}
+
+#[test]
+fn test_python_roomless_notice_sets_and_disconnect_clears_motd() {
+    let data = load_fixture("rrc_motd_notice.cbor");
+    let mut hub = make_test_hub();
+    let events = hub.handle_packet(&data);
+    assert_eq!(hub.motd.as_deref(), Some("Welcome to TestHub"));
+    assert!(matches!(
+        events.as_slice(),
+        [RrcEvent::Notice { room: None, text, .. }] if text == "Welcome to TestHub"
+    ));
+
+    hub.reset_on_disconnect();
+    assert_eq!(hub.motd, None);
 }
 
 #[test]
@@ -165,6 +237,29 @@ fn test_decode_python_parted_envelope() {
     let data = load_fixture("rrc_parted.cbor");
     let env = decode_envelope(&data).expect("failed to decode parted");
     assert_eq!(get_int(&env, K_T), Some(T_PARTED as i128));
+}
+
+#[test]
+fn test_python_joined_and_parted_advisory_nicknames() {
+    let joined = load_fixture("rrc_joined.cbor");
+    let joined_env = decode_envelope(&joined).unwrap();
+    let peer = get_bytes(&joined_env, K_SRC).unwrap();
+    let mut hub = make_test_hub();
+
+    hub.handle_packet(&joined);
+    assert_eq!(hub.nicks.get(&peer).map(String::as_str), Some("alice"));
+    assert_eq!(
+        hub.get_messages("general").last().unwrap().text,
+        "alice joined"
+    );
+    assert!(hub.get_members("general").contains(&peer.as_slice()));
+
+    hub.handle_packet(&load_fixture("rrc_parted.cbor"));
+    assert_eq!(
+        hub.get_messages("general").last().unwrap().text,
+        "alice left"
+    );
+    assert!(!hub.get_members("general").contains(&peer.as_slice()));
 }
 
 #[test]
@@ -202,6 +297,19 @@ fn test_decode_python_resource_envelope() {
     assert_eq!(get_text(body, B_RES_KIND).as_deref(), Some("notice"));
     assert_eq!(get_int(body, B_RES_SIZE), Some(19));
     assert!(get_bytes(body, B_RES_SHA256).is_some());
+    assert_eq!(get_text(body, B_RES_ENCODING).as_deref(), Some("utf-8"));
+}
+
+#[test]
+fn test_decode_python_motd_resource_envelope() {
+    let data = load_fixture("rrc_motd_resource_envelope.cbor");
+    let env = decode_envelope(&data).expect("failed to decode MOTD resource envelope");
+    assert_eq!(get_int(&env, K_T), Some(T_RESOURCE_ENVELOPE as i128));
+
+    let body = map_get(&env, K_BODY).expect("missing body");
+    assert_eq!(get_text(body, B_RES_KIND).as_deref(), Some("motd"));
+    assert_eq!(get_int(body, B_RES_SIZE), Some(21));
+    assert_eq!(get_bytes(body, B_RES_SHA256).unwrap().len(), 32);
     assert_eq!(get_text(body, B_RES_ENCODING).as_deref(), Some("utf-8"));
 }
 
@@ -245,6 +353,8 @@ fn test_handle_python_welcome_in_hub_state() {
         }
         other => panic!("expected Connected, got {:?}", other),
     }
+    assert_eq!(hub.hub_caps.get(&CAP_RESOURCE_ENVELOPE), Some(&true));
+    assert_eq!(hub.hub_caps.get(&CAP_ACTION), Some(&true));
 }
 
 #[test]
@@ -301,6 +411,38 @@ fn test_load_python_history_log() {
     for (i, (got, want)) in texts.iter().zip(expected_msgs.iter()).enumerate() {
         assert_eq!(got, want, "history entry {i}");
     }
+}
+
+#[test]
+fn test_python_history_policy_compatibility() {
+    let fixture = load_fixture("rrc_history_3entries.log");
+    let tmp = tempfile::tempdir().unwrap();
+
+    let mut filtered = make_test_hub();
+    filtered.add_room("general");
+    let path = filtered.history_path(tmp.path(), "general");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &fixture).unwrap();
+    filtered.load_history(tmp.path());
+    let messages = filtered.get_messages("general");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].kind, "msg");
+
+    let mut unfiltered = make_test_hub();
+    unfiltered.add_room("general");
+    unfiltered.set_filter_loaded_history(false);
+    unfiltered.load_history(tmp.path());
+    assert_eq!(unfiltered.get_messages("general").len(), 3);
+    unfiltered.clean_ephemeral_history(1_700_000_604_000);
+    let messages = unfiltered.get_messages("general");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].kind, "msg");
+
+    unfiltered.set_ephemeral_notices_secs(0);
+    unfiltered.set_filter_loaded_history(false);
+    unfiltered.load_history(tmp.path());
+    unfiltered.clean_ephemeral_history(u64::MAX);
+    assert_eq!(unfiltered.get_messages("general").len(), 3);
 }
 
 #[test]
@@ -386,12 +528,16 @@ fn test_encode_rust_decode_python_roundtrip_all_types() {
         "rrc_join.cbor",
         "rrc_joined.cbor",
         "rrc_msg.cbor",
+        "rrc_action.cbor",
         "rrc_notice.cbor",
+        "rrc_motd_notice.cbor",
         "rrc_part.cbor",
         "rrc_parted.cbor",
         "rrc_ping.cbor",
         "rrc_pong.cbor",
         "rrc_error.cbor",
+        "rrc_resource_envelope.cbor",
+        "rrc_motd_resource_envelope.cbor",
     ];
 
     for name in &envelopes {

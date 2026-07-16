@@ -245,3 +245,33 @@ fn test_parse_python_micron_plain_text_render() {
     assert!(plain.contains("literal mode"), "literal content preserved");
     assert!(plain.contains("cell1"), "table content in plain text");
 }
+
+#[test]
+fn test_parse_python_micron_anchors() {
+    let doc_text = load_text_fixture("micron_anchors.mu");
+    let expected: serde_json::Value =
+        serde_json::from_str(&load_text_fixture("micron_anchors_expected.json"))
+            .expect("valid anchor fixture");
+    let doc = MicronParser::parse(&doc_text);
+
+    let anchors = expected["anchors"]
+        .as_object()
+        .expect("anchor map")
+        .iter()
+        .map(|(name, block)| {
+            (
+                name.clone(),
+                block.as_u64().expect("anchor block index") as usize,
+            )
+        })
+        .collect();
+    let header_blocks = expected["header_rows"]
+        .as_array()
+        .expect("header rows")
+        .iter()
+        .map(|block| block.as_u64().expect("header block index") as usize)
+        .collect::<Vec<_>>();
+
+    assert_eq!(doc.anchors, anchors);
+    assert_eq!(doc.header_blocks, header_blocks);
+}

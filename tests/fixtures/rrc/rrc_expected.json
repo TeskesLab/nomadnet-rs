@@ -32,10 +32,20 @@
     "body": "Hello world!",
     "nick": "alice"
   },
+  "action": {
+    "type": 22,
+    "room": "general",
+    "body": "waves hello",
+    "nick": "alice"
+  },
   "notice": {
     "type": 21,
     "room": "general",
     "body": "alice joined the room"
+  },
+  "motd": {
+    "type": 21,
+    "body": "Welcome to TestHub"
   },
   "part": {
     "type": 12,

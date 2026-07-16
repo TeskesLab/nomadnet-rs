@@ -1,0 +1,54 @@
+[
+  {
+    "input": "abc123:/page/index.mu",
+    "url": "abc123:/page/index.mu",
+    "fields": []
+  },
+  {
+    "input": "abc123:/page/index.mu`name=Alice|age=30",
+    "url": "abc123:/page/index.mu",
+    "fields": [
+      [
+        "var_name",
+        "Alice"
+      ],
+      [
+        "var_age",
+        "30"
+      ]
+    ]
+  },
+  {
+    "input": "abc123:/page/index.mu`invalid|name=Bob",
+    "url": "abc123:/page/index.mu",
+    "fields": [
+      [
+        "var_name",
+        "Bob"
+      ]
+    ]
+  },
+  {
+    "input": "abc123:/page/index.mu`empty=|=value|equals=a=b|missing|name=Bob",
+    "url": "abc123:/page/index.mu",
+    "fields": [
+      [
+        "var_empty",
+        ""
+      ],
+      [
+        "var_",
+        "value"
+      ],
+      [
+        "var_name",
+        "Bob"
+      ]
+    ]
+  },
+  {
+    "input": "abc123:/page/index.mu`name=Bob`extra",
+    "url": "abc123:/page/index.mu`name=Bob`extra",
+    "fields": []
+  }
+]

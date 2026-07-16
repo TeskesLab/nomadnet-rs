@@ -1,0 +1,14 @@
+{
+  "anchors": {
+    "intro": 0,
+    "first-section": 1,
+    "target": 2,
+    "caf-more": 4,
+    "after-table": 11
+  },
+  "header_rows": [
+    1,
+    4,
+    11
+  ]
+}

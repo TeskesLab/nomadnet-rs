@@ -46,6 +46,26 @@ fn test_load_python_full_directory() {
 }
 
 #[test]
+fn test_load_python_directory_notes() {
+    let data = load_fixture("directory_full.cbor");
+    let expected = load_expected();
+    let entries = expected["entries"].as_array().unwrap();
+
+    let mut dir = NomadDirectory::new();
+    dir.load_from_bytes(&data).unwrap();
+
+    for entry_value in entries {
+        let hash = hex::decode(entry_value["hash_hex"].as_str().unwrap()).unwrap();
+        let mut source_hash = [0u8; 16];
+        source_hash.copy_from_slice(&hash);
+
+        let peer = dir.find(&source_hash).expect("peer");
+        assert_eq!(peer.notes, entry_value["notes"].as_str().unwrap());
+        assert!(peer.identity_hash.is_none());
+    }
+}
+
+#[test]
 fn test_load_python_directory_trust_levels() {
     let data = load_fixture("directory_full.cbor");
     let expected = load_expected();
@@ -179,6 +199,7 @@ fn test_directory_roundtrip_preserves_entries() {
             .expect("dir2 should have peer after roundtrip");
         assert_eq!(p1.display_name, p2.display_name, "display_name roundtrip");
         assert_eq!(p1.trust_level, p2.trust_level, "trust_level roundtrip");
+        assert_eq!(p1.notes, p2.notes, "notes roundtrip");
     }
 }
 

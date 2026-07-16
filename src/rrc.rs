@@ -25,6 +25,7 @@ pub const T_PART: u64 = 12;
 pub const T_PARTED: u64 = 13;
 pub const T_MSG: u64 = 20;
 pub const T_NOTICE: u64 = 21;
+pub const T_ACTION: u64 = 22;
 pub const T_PING: u64 = 30;
 pub const T_PONG: u64 = 31;
 pub const T_ERROR: u64 = 40;
@@ -46,6 +47,7 @@ pub const L_MAX_ROOMS_PER_SESSION: u64 = 3;
 pub const L_RATE_LIMIT_MSGS_PER_MINUTE: u64 = 4;
 
 pub const CAP_RESOURCE_ENVELOPE: u64 = 0;
+pub const CAP_ACTION: u64 = 1;
 
 pub const B_RES_ID: u64 = 0;
 pub const B_RES_KIND: u64 = 1;
@@ -64,6 +66,8 @@ pub const DEFAULT_MAX_MSG_BYTES: usize = 350;
 pub const DEFAULT_MAX_ROOMS: usize = 32;
 pub const DEFAULT_RATE_PER_MINUTE: u64 = 240;
 pub const SENT_IDS_CAPACITY: usize = 256;
+pub const DEFAULT_EPHEMERAL_NOTICES_SECS: u64 = 600;
+pub const HISTORY_CLEAN_INTERVAL_MS: u64 = 5_000;
 
 pub const H_KIND: &str = "k";
 pub const H_SRC: &str = "s";
@@ -259,6 +263,14 @@ pub enum RrcEvent {
         ts: u64,
         mention: bool,
     },
+    Action {
+        hub_hash: Vec<u8>,
+        room: Option<String>,
+        nick: Option<String>,
+        text: String,
+        ts: u64,
+        mention: bool,
+    },
     Notice {
         hub_hash: Vec<u8>,
         room: Option<String>,
@@ -393,6 +405,8 @@ pub struct RRCHubState {
     pub hub_name: Option<String>,
     pub hub_version: Option<String>,
     pub limits: HubLimits,
+    pub hub_caps: HashMap<u64, bool>,
+    pub motd: Option<String>,
     pub rooms: HashSet<String>,
     pub messages: HashMap<String, Vec<RRCMessage>>,
     pub notices: Vec<RRCMessage>,
@@ -419,6 +433,9 @@ pub struct RRCHubState {
     own_hash: Vec<u8>,
     nickname_fn: Arc<dyn Fn() -> Option<String> + Send + Sync>,
     per_room_cap: Option<usize>,
+    filter_loaded_history: bool,
+    ephemeral_notices_secs: Option<u64>,
+    last_history_clean_ms: u64,
     history_write_failed: bool,
 }
 
@@ -451,6 +468,8 @@ impl RRCHubState {
             hub_name: None,
             hub_version: None,
             limits: HubLimits::default(),
+            hub_caps: HashMap::new(),
+            motd: None,
             rooms: HashSet::new(),
             messages: HashMap::new(),
             notices: Vec::new(),
@@ -477,6 +496,9 @@ impl RRCHubState {
             nickname_fn,
             pending_pings: HashMap::new(),
             per_room_cap: None,
+            filter_loaded_history: true,
+            ephemeral_notices_secs: Some(DEFAULT_EPHEMERAL_NOTICES_SECS),
+            last_history_clean_ms: 0,
             history_write_failed: false,
         }
     }
@@ -509,6 +531,46 @@ impl RRCHubState {
         self.per_room_cap = cap;
     }
 
+    pub fn filter_loaded_history(&self) -> bool {
+        self.filter_loaded_history
+    }
+
+    pub fn set_filter_loaded_history(&mut self, filter: bool) {
+        self.filter_loaded_history = filter;
+    }
+
+    pub fn ephemeral_notices_secs(&self) -> Option<u64> {
+        self.ephemeral_notices_secs
+    }
+
+    pub fn set_ephemeral_notices_secs(&mut self, seconds: u64) {
+        self.ephemeral_notices_secs = (seconds > 0).then_some(seconds);
+    }
+
+    pub fn clean_ephemeral_history(&mut self, current_time_ms: u64) {
+        let Some(retention_secs) = self.ephemeral_notices_secs else {
+            return;
+        };
+        let retention_ms = retention_secs.saturating_mul(1_000);
+        for messages in self.messages.values_mut() {
+            messages.retain(|message| {
+                !matches!(message.kind.as_str(), "system" | "notice")
+                    || current_time_ms.saturating_sub(message.ts) <= retention_ms
+            });
+        }
+        self.notices.retain(|message| {
+            !matches!(message.kind.as_str(), "system" | "notice")
+                || current_time_ms.saturating_sub(message.ts) <= retention_ms
+        });
+        self.last_history_clean_ms = current_time_ms;
+    }
+
+    fn clean_ephemeral_history_if_due(&mut self, current_time_ms: u64) {
+        if current_time_ms.saturating_sub(self.last_history_clean_ms) >= HISTORY_CLEAN_INTERVAL_MS {
+            self.clean_ephemeral_history(current_time_ms);
+        }
+    }
+
     pub fn reconnect_backoff_secs(&self) -> f64 {
         let exp = self.reconnect_attempts.min(MAX_RECONNECT_EXPONENT);
         (RECONNECT_BASE_SECS.powi(exp as i32))
@@ -527,7 +589,7 @@ impl RRCHubState {
             }
         }
         if !local {
-            if let Some(ref room) = msg.room {
+            if let Some(room) = &msg.room {
                 let is_active = self.active_room.as_ref().is_some_and(|ar| ar == room);
                 if !is_active {
                     self.unread_rooms.insert(room.clone());
@@ -537,6 +599,7 @@ impl RRCHubState {
                 }
             }
         }
+        self.clean_ephemeral_history_if_due(now_ms());
     }
 
     fn record_system(&mut self, room: Option<&str>, text: &str) {
@@ -563,6 +626,7 @@ impl RRCHubState {
                 self.messages.get_mut(&key).unwrap().drain(..excess);
             }
         }
+        self.clean_ephemeral_history_if_due(now_ms());
     }
 
     pub(crate) fn record_notice(&mut self, msg: RRCMessage) {
@@ -571,7 +635,7 @@ impl RRCHubState {
         if self.notices.len() > 200 {
             self.notices.drain(..self.notices.len() - 200);
         }
-        if let Some(ref room) = msg.room {
+        if let Some(room) = &msg.room {
             let buf = self.messages.entry(room.clone()).or_default();
             buf.push(msg.clone());
             if let Some(c) = cap {
@@ -582,6 +646,7 @@ impl RRCHubState {
             }
             self.unread_rooms.insert(room.clone());
         }
+        self.clean_ephemeral_history_if_due(now_ms());
     }
 
     pub fn handle_packet(&mut self, data: &[u8]) -> Vec<RrcEvent> {
@@ -644,6 +709,18 @@ impl RRCHubState {
                     if let Some(ver) = map_get_str(body_pairs, B_WELCOME_VER) {
                         hub_version = Some(ver.to_string());
                     }
+                    if let Some(caps_pairs) = map_get_map(body_pairs, B_WELCOME_CAPS) {
+                        self.hub_caps = caps_pairs
+                            .iter()
+                            .filter_map(|(key, value)| {
+                                let key = get_u64(key)?;
+                                let Value::Bool(enabled) = value else {
+                                    return None;
+                                };
+                                Some((key, *enabled))
+                            })
+                            .collect();
+                    }
                     if let Some(limits_pairs) = map_get_map(body_pairs, B_WELCOME_LIMITS) {
                         if let Some(v) = map_get(limits_pairs, L_MAX_NICK_BYTES).and_then(get_u64) {
                             self.limits.max_nick_bytes = v as usize;
@@ -701,6 +778,7 @@ impl RRCHubState {
                                 })
                                 .unwrap_or_default()
                         });
+                    let advisory_nick = map_get_str(pairs, K_NICK);
 
                     let self_join = self.pending_joins.remove(&room);
                     let silent = self.silent_joins.remove(&room);
@@ -728,6 +806,11 @@ impl RRCHubState {
                         } else {
                             None
                         };
+                        if let (Some(joiner), Some(nick)) = (&joiner, advisory_nick) {
+                            if !nick.is_empty() {
+                                self.nicks.insert(joiner.clone(), nick.to_string());
+                            }
+                        }
                         if let Some(j) = joiner {
                             let dn = self.display_name_for(&j);
                             self.record_system(Some(&room), &format!("{} joined", dn));
@@ -748,6 +831,7 @@ impl RRCHubState {
                             _ => None,
                         })
                         .unwrap_or_default();
+                    let advisory_nick = map_get_str(pairs, K_NICK);
 
                     let self_part = self.pending_parts.remove(&room);
 
@@ -770,6 +854,11 @@ impl RRCHubState {
                         } else {
                             None
                         };
+                        if let (Some(parter), Some(nick)) = (&parter, advisory_nick) {
+                            if !nick.is_empty() {
+                                self.nicks.insert(parter.clone(), nick.to_string());
+                            }
+                        }
                         if let Some(p) = parter {
                             let dn = self.display_name_for(&p);
                             self.record_system(Some(&room), &format!("{} left", dn));
@@ -777,20 +866,20 @@ impl RRCHubState {
                     }
                 }
             }
-            T_MSG => {
+            T_MSG | T_ACTION => {
                 let body = map_get_str(pairs, K_BODY).unwrap_or("");
                 let room_raw = map_get_str(pairs, K_ROOM);
                 let src = map_get_bytes(pairs, K_SRC).map(|b| b.to_vec());
                 let nick = map_get_str(pairs, K_NICK).map(|s| s.to_string());
                 let mid = map_get_bytes(pairs, K_ID);
 
-                if let (Some(ref s), Some(ref mid_bytes)) = (&src, &mid) {
+                if let (Some(s), Some(mid_bytes)) = (&src, &mid) {
                     if s == &self.own_hash && self.sent_ids.iter().any(|id| id == mid_bytes) {
                         return events;
                     }
                 }
 
-                if let (Some(ref s), Some(ref n)) = (&src, &nick) {
+                if let (Some(s), Some(n)) = (&src, &nick) {
                     self.nicks.insert(s.clone(), n.clone());
                     if let Some(r) = room_raw {
                         let rn = normalize_room(r);
@@ -801,29 +890,42 @@ impl RRCHubState {
                 let is_own = src.as_ref() == Some(&self.own_hash);
                 let mut mention = false;
                 if !is_own {
-                    if let Some(ref own_nick) = self.get_effective_nick() {
+                    if let Some(own_nick) = self.get_effective_nick().as_deref() {
                         mention = check_mention(body, own_nick);
                     }
                 }
 
                 let room = room_raw.map(normalize_room);
+                let kind = if t == T_ACTION { "action" } else { "msg" };
                 let msg = RRCMessage {
-                    kind: "msg".to_string(),
-                    room: room.clone(),
+                    kind: kind.to_string(),
+                    room,
                     src,
                     nick,
                     text: body.to_string(),
                     ts: now_ms(),
                     mention,
                 };
-                events.push(RrcEvent::Message {
-                    hub_hash: self.hub_hash.clone(),
-                    room: msg.room.clone(),
-                    nick: msg.nick.clone(),
-                    text: msg.text.clone(),
-                    ts: msg.ts,
-                    mention: msg.mention,
-                });
+                let event = if t == T_ACTION {
+                    RrcEvent::Action {
+                        hub_hash: self.hub_hash.clone(),
+                        room: msg.room.clone(),
+                        nick: msg.nick.clone(),
+                        text: msg.text.clone(),
+                        ts: msg.ts,
+                        mention: msg.mention,
+                    }
+                } else {
+                    RrcEvent::Message {
+                        hub_hash: self.hub_hash.clone(),
+                        room: msg.room.clone(),
+                        nick: msg.nick.clone(),
+                        text: msg.text.clone(),
+                        ts: msg.ts,
+                        mention: msg.mention,
+                    }
+                };
+                events.push(event);
                 self.record_message(msg, false);
             }
             T_NOTICE => {
@@ -881,6 +983,9 @@ impl RRCHubState {
                 }
 
                 let room = room_raw.map(normalize_room);
+                if room.is_none() && !body.trim().is_empty() {
+                    self.motd = Some(body.to_string());
+                }
                 let msg = RRCMessage {
                     kind: "notice".to_string(),
                     room: room.clone(),
@@ -971,10 +1076,10 @@ impl RRCHubState {
     }
 
     pub fn build_hello(&mut self) -> Vec<u8> {
-        let caps = Value::Map(vec![(
-            Value::from(CAP_RESOURCE_ENVELOPE),
-            Value::Bool(true),
-        )]);
+        let caps = Value::Map(vec![
+            (Value::from(CAP_RESOURCE_ENVELOPE), Value::Bool(true)),
+            (Value::from(CAP_ACTION), Value::Bool(true)),
+        ]);
         let body = Value::Map(vec![
             (
                 Value::from(B_HELLO_NAME),
@@ -1072,6 +1177,52 @@ impl RRCHubState {
         Ok(payload)
     }
 
+    pub fn build_action(&mut self, room: &str, text: &str) -> Result<Vec<u8>, String> {
+        let room = normalize_room(room);
+        if text.trim().is_empty() {
+            return Err("action text must be non-empty".to_string());
+        }
+        if text.len() > self.limits.max_msg_body_bytes {
+            return Err("action too long for hub limit".to_string());
+        }
+        let nick = self.get_effective_nick();
+        let env = make_envelope(
+            T_ACTION,
+            &self.own_hash,
+            Some(&room),
+            Some(Value::Text(text.to_string())),
+            nick.as_deref(),
+            None,
+            None,
+        );
+        if let Some(Value::Bytes(id)) = map_get(
+            match &env {
+                Value::Map(pairs) => pairs,
+                _ => unreachable!(),
+            },
+            K_ID,
+        ) {
+            self.sent_ids.push_back(id.clone());
+            if self.sent_ids.len() > SENT_IDS_CAPACITY {
+                self.sent_ids.pop_front();
+            }
+        }
+        let payload = encode_envelope(&env);
+        self.record_message(
+            RRCMessage {
+                kind: "action".to_string(),
+                room: Some(room),
+                src: Some(self.own_hash.clone()),
+                nick,
+                text: text.to_string(),
+                ts: now_ms(),
+                mention: false,
+            },
+            true,
+        );
+        Ok(payload)
+    }
+
     pub fn build_ping(&mut self, room: Option<&str>) -> Vec<u8> {
         let mut id = [0u8; 8];
         let _ = getrandom::fill(&mut id);
@@ -1156,6 +1307,7 @@ impl RRCHubState {
 
     pub fn reset_on_disconnect(&mut self) {
         self.welcomed = false;
+        self.motd = None;
         self.members.clear();
         self.pending_joins.clear();
         self.pending_parts.clear();
@@ -1290,8 +1442,13 @@ impl RRCHubState {
             }
             let mut msgs = Vec::new();
             for entry in &window {
-                if let Some(m) = self.msg_from_history_entry(&room, entry) {
-                    msgs.push(m);
+                if let Some(message) = self.msg_from_history_entry(&room, entry) {
+                    if self.filter_loaded_history
+                        && matches!(message.kind.as_str(), "system" | "notice")
+                    {
+                        continue;
+                    }
+                    msgs.push(message);
                 }
             }
             self.messages.insert(room, msgs);

@@ -151,6 +151,7 @@ match events.recv().await {
 ### RRC chat protocol
 
 ```rust
+use std::sync::Arc;
 use nomadnet_rs::{RRCHubState, RrcEvent, parse_rrc_url};
 
 // Parse an rrc:// URL
@@ -158,7 +159,7 @@ let (hash, dest_name, room) = parse_rrc_url("rrc://aabbccddeeff00112233445566778
 
 // Create hub state
 let mut hub = RRCHubState::new(hash, my_identity_hash, dest_name.as_deref(), None,
-    Box::new(|| Some("mynick".to_string())));
+    Arc::new(|| Some("mynick".to_string())));
 
 // Build protocol packets (send via RNS Link)
 let hello = hub.build_hello();
@@ -175,9 +176,12 @@ let events: Vec<RrcEvent> = hub.handle_packet(&incoming_bytes);
 |--------|-------------|
 | [`node`] | `NomadNode` + `PageCache` + `FileCache` — serve pages and files via RNS Link request/response |
 | [`micron`] | `MicronBuilder` + `TableAlign` — fluent API for NomadNet page markup |
+| [`micron_parser`] | `MicronParser` + `MicronDocument` — parse Micron markup into a structured document |
 | [`directory`] | `NomadDirectory` — track discovered NomadNet nodes with typed announce streams (node/peer/pn) |
 | [`browser`] | `NomadBrowser` — fetch pages and files from remote nodes, with URL field parsing and `rrc://` links |
+| [`client`] | `NomadClient` + `NomadClientCallbacks` — coordinate browser, directory, node, and RRC callbacks |
 | [`rrc`] | `RRCHubState` + `RrcEvent` — RRC protocol client for IRC-like chat over Reticulum |
+| [`rrc_worker`] | `RrcWorker` — manage RRC links, reconnects, resources, and RNS callbacks |
 | [`util`] | `sanitize_name()` + `strip_modifiers()` — Unicode display name normalization |
 | [`types`] | Shared types: `NodeConfig`, `BrowseEvent`, `DirectoryEntry`, `AnnounceKind`, `NomadError` |
 

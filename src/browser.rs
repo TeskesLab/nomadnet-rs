@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -418,25 +418,41 @@ pub struct ParsedUrlFields {
 /// ]);
 /// ```
 pub fn parse_url_fields(url: &str) -> ParsedUrlFields {
-    match url.split_once('`') {
-        Some((base, fields_str)) => {
-            let fields = fields_str
-                .split('|')
-                .filter_map(|entry| {
-                    let (k, v) = entry.split_once('=')?;
-                    Some((format!("var_{k}"), v.to_string()))
-                })
-                .collect();
-            ParsedUrlFields {
-                url: base.to_string(),
-                fields,
-            }
-        }
-        None => ParsedUrlFields {
+    let mut components = url.split('`');
+    let base = components.next().unwrap_or_default();
+    let fields_str = components.next();
+    if fields_str.is_none() || components.next().is_some() {
+        return ParsedUrlFields {
             url: url.to_string(),
             fields: Vec::new(),
-        },
+        };
     }
+    let fields = fields_str
+        .unwrap_or_default()
+        .split('|')
+        .filter_map(|entry| {
+            let mut parts = entry.split('=');
+            let key = parts.next()?;
+            let value = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            Some((format!("var_{key}"), value.to_string()))
+        })
+        .collect();
+    ParsedUrlFields {
+        url: base.to_string(),
+        fields,
+    }
+}
+
+fn prepare_url_request(path: &str) -> Result<(String, Vec<u8>), NomadError> {
+    let parsed = parse_url_fields(path);
+    if parsed.fields.is_empty() {
+        return Ok((parsed.url, Vec::new()));
+    }
+    let fields: BTreeMap<_, _> = parsed.fields.into_iter().collect();
+    Ok((parsed.url, rmp_serde::to_vec(&fields)?))
 }
 
 /// Result of dispatching a link via [`NomadBrowser::handle_link`].
@@ -508,6 +524,18 @@ impl NomadBrowser {
     pub fn events(&self) -> Receiver<BrowseEvent> {
         let mut guard = self.event_rx.lock().unwrap_or_else(|e| e.into_inner());
         guard.take().expect("events() called more than once")
+    }
+
+    pub fn owns_link(&self, link_id: &LinkId) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&link_id.0)
+            || self
+                .link_to_dest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&link_id.0)
     }
 
     pub fn cache(&self) -> &BrowseCache {
@@ -901,7 +929,8 @@ impl NomadBrowser {
         sig_pub_bytes: [u8; 32],
         path: &str,
     ) -> Result<(), NomadError> {
-        self.fetch_with_data(node, dest_hash, sig_pub_bytes, path, &[])
+        let (path, data) = prepare_url_request(path)?;
+        self.fetch_with_data(node, dest_hash, sig_pub_bytes, &path, &data)
     }
 
     /// Fetch a page from a remote node with custom request data.
@@ -985,24 +1014,16 @@ impl NomadBrowser {
         path: &str,
         data: Option<&[u8]>,
     ) -> Result<(), NomadError> {
+        let parsed = parse_url_fields(path);
         let request_data = match data {
-            Some(d) => d.to_vec(),
+            Some(data) => data.to_vec(),
+            None if parsed.fields.is_empty() => Vec::new(),
             None => {
-                let parsed = parse_url_fields(path);
-                if parsed.fields.is_empty() {
-                    Vec::new()
-                } else {
-                    parsed
-                        .fields
-                        .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join("\0")
-                        .into_bytes()
-                }
+                let fields: BTreeMap<_, _> = parsed.fields.into_iter().collect();
+                rmp_serde::to_vec(&fields)?
             }
         };
-        self.fetch_with_data(node, dest_hash, sig_pub_bytes, path, &request_data)
+        self.fetch_with_data(node, dest_hash, sig_pub_bytes, &parsed.url, &request_data)
     }
 
     pub fn handle_rrc_link(&self, url: &str) -> Result<(), String> {
@@ -1358,6 +1379,34 @@ mod tests {
         let result = parse_url_fields("abc123:/page/index.mu`invalid|name=Bob");
         assert_eq!(result.url, "abc123:/page/index.mu");
         assert_eq!(result.fields, vec![("var_name".into(), "Bob".into())]);
+    }
+
+    #[test]
+    fn parse_url_fields_matches_python_split_rules() {
+        let result =
+            parse_url_fields("abc123:/page/index.mu`empty=|=value|equals=a=b|missing|name=Bob");
+        assert_eq!(
+            result.fields,
+            vec![
+                ("var_empty".into(), String::new()),
+                ("var_".into(), "value".into()),
+                ("var_name".into(), "Bob".into()),
+            ]
+        );
+
+        let result = parse_url_fields("abc123:/page/index.mu`name=Bob`extra");
+        assert_eq!(result.url, "abc123:/page/index.mu`name=Bob`extra");
+        assert!(result.fields.is_empty());
+    }
+
+    #[test]
+    fn prepare_url_request_strips_fields_and_encodes_messagepack_map() {
+        let (path, data) = prepare_url_request("/page/index.mu`name=Alice|age=30").unwrap();
+        let fields: HashMap<String, String> = rmp_serde::from_slice(&data).unwrap();
+
+        assert_eq!(path, "/page/index.mu");
+        assert_eq!(fields.get("var_name").map(String::as_str), Some("Alice"));
+        assert_eq!(fields.get("var_age").map(String::as_str), Some("30"));
     }
 
     #[test]

@@ -438,6 +438,7 @@ impl NomadDirectory {
                     Some(r) => ciborium::value::Value::Integer(CborInt::from(r)),
                     None => ciborium::value::Value::Null,
                 },
+                ciborium::value::Value::Text(entry.notes.clone()),
                 match &entry.identity_hash {
                     Some(h) => ciborium::value::Value::Bytes(h.to_vec()),
                     None => ciborium::value::Value::Null,
@@ -567,14 +568,26 @@ impl NomadDirectory {
                         }
                         _ => None,
                     });
-                    let identity_hash = fields.get(7).and_then(|v| match v {
-                        ciborium::value::Value::Bytes(b) if b.len() == 16 => {
-                            let mut h = [0u8; 16];
-                            h.copy_from_slice(b);
-                            Some(h)
+                    let (notes, legacy_identity_hash) = match fields.get(7) {
+                        Some(ciborium::value::Value::Text(notes)) => (notes.clone(), None),
+                        Some(ciborium::value::Value::Bytes(bytes)) if bytes.len() == 16 => {
+                            let mut hash = [0u8; 16];
+                            hash.copy_from_slice(bytes);
+                            (String::new(), Some(hash))
                         }
-                        _ => None,
-                    });
+                        _ => (String::new(), None),
+                    };
+                    let identity_hash = fields
+                        .get(8)
+                        .and_then(|value| match value {
+                            ciborium::value::Value::Bytes(bytes) if bytes.len() == 16 => {
+                                let mut hash = [0u8; 16];
+                                hash.copy_from_slice(bytes);
+                                Some(hash)
+                            }
+                            _ => None,
+                        })
+                        .or(legacy_identity_hash);
 
                     self.peer_entries.insert(
                         source_hash,
@@ -586,6 +599,7 @@ impl NomadDirectory {
                             preferred_delivery,
                             identify_on_connect: identify,
                             sort_rank,
+                            notes,
                             identity_hash,
                         },
                     );
@@ -995,6 +1009,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(1),
+            notes: String::new(),
             identity_hash: None,
         });
 
@@ -1018,6 +1033,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         assert!(dir.is_known(&hash));
@@ -1046,6 +1062,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         dir.remember(PeerEntry {
@@ -1056,6 +1073,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
 
@@ -1078,6 +1096,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
 
@@ -1101,6 +1120,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
 
@@ -1119,6 +1139,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         assert_eq!(dir.simplest_display_str(&hash), "Alice");
@@ -1136,6 +1157,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         let s = dir.simplest_display_str(&hash);
@@ -1166,6 +1188,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Propagated,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         assert_eq!(dir2.preferred_delivery(&hash), DeliveryMethod::Propagated);
@@ -1185,6 +1208,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: true,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         assert!(dir.should_identify_on_connect(&hash));
@@ -1204,7 +1228,8 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(1),
-            identity_hash: None,
+            notes: "Met at the mesh meetup".to_string(),
+            identity_hash: Some([0xCC; 16]),
         });
         dir.remember(PeerEntry {
             source_hash: [0xBB; 16],
@@ -1214,6 +1239,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Propagated,
             identify_on_connect: true,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
 
@@ -1234,6 +1260,8 @@ mod tests {
         assert!(alice.hosts_node);
         assert_eq!(alice.preferred_delivery, DeliveryMethod::Direct);
         assert_eq!(alice.sort_rank, Some(1));
+        assert_eq!(alice.notes, "Met at the mesh meetup");
+        assert_eq!(alice.identity_hash, Some([0xCC; 16]));
 
         let bob = dir2.find(&[0xBB; 16]).unwrap();
         assert_eq!(bob.display_name.as_deref(), Some("Bob"));
@@ -1246,6 +1274,35 @@ mod tests {
         assert_eq!(dir2.node_announces().len(), 1);
         assert_eq!(dir2.peer_announces().len(), 1);
         assert_eq!(dir2.node_announces()[0].source_hash, [0xA1; 16]);
+    }
+
+    #[test]
+    fn test_load_migrates_legacy_rust_identity_hash_field() {
+        let source_hash = [0xAA; 16];
+        let identity_hash = [0xBB; 16];
+        let legacy_entry = ciborium::value::Value::Array(vec![
+            ciborium::value::Value::Bytes(source_hash.to_vec()),
+            ciborium::value::Value::Text("Legacy".to_string()),
+            ciborium::value::Value::Integer(ciborium::value::Integer::from(0xFF_u64)),
+            ciborium::value::Value::Bool(false),
+            ciborium::value::Value::Integer(ciborium::value::Integer::from(0x01_u64)),
+            ciborium::value::Value::Bool(false),
+            ciborium::value::Value::Null,
+            ciborium::value::Value::Bytes(identity_hash.to_vec()),
+        ]);
+        let directory = ciborium::value::Value::Map(vec![(
+            ciborium::value::Value::Text("entry_list".to_string()),
+            ciborium::value::Value::Array(vec![legacy_entry]),
+        )]);
+        let mut data = Vec::new();
+        ciborium::ser::into_writer(&directory, &mut data).unwrap();
+
+        let mut loaded = NomadDirectory::new();
+        loaded.load_from_bytes(&data).unwrap();
+
+        let peer = loaded.find(&source_hash).unwrap();
+        assert!(peer.notes.is_empty());
+        assert_eq!(peer.identity_hash, Some(identity_hash));
     }
 
     #[test]
@@ -1279,6 +1336,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         dir.remember(PeerEntry {
@@ -1289,6 +1347,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
         dir.remember(PeerEntry {
@@ -1299,6 +1358,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(0),
+            notes: String::new(),
             identity_hash: None,
         });
 
@@ -1321,6 +1381,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: Some(42),
+            notes: String::new(),
             identity_hash: None,
         });
         assert_eq!(dir.sort_rank(&[0x99; 16]), Some(42));
@@ -1340,6 +1401,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: Some(identity_hash),
         });
 
@@ -1366,6 +1428,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
 
@@ -1398,6 +1461,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: Some(identity_hash),
         });
 
@@ -1428,6 +1492,7 @@ mod tests {
             preferred_delivery: DeliveryMethod::Direct,
             identify_on_connect: false,
             sort_rank: None,
+            notes: String::new(),
             identity_hash: None,
         });
 

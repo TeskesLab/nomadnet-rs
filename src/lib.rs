@@ -64,6 +64,7 @@
 //! ```
 
 pub mod browser;
+pub mod client;
 pub mod directory;
 pub mod micron;
 pub mod micron_parser;
@@ -77,6 +78,7 @@ pub use browser::{
     expand_shorthands, parse_url_fields, BrowseCache, BrowserHistory, HistoryEntry, HistoryGuard,
     NomadBrowser, PagePartial, ParsedUrlFields, PartialManager,
 };
+pub use client::{NomadClient, NomadClientCallbacks};
 pub use directory::{
     associated_lxmf_dest_hash, associated_node_dest_hash, is_nomadnet_announce, NomadDirectory,
 };

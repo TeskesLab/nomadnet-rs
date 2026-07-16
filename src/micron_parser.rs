@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +113,8 @@ pub struct MicronDocument {
     pub cache_secs: Option<u32>,
     pub default_fg: Option<String>,
     pub default_bg: Option<String>,
+    pub anchors: BTreeMap<String, usize>,
+    pub header_blocks: Vec<usize>,
 }
 
 struct ParserState {
@@ -125,6 +128,8 @@ struct ParserState {
     default_align: MicronAlign,
     default_fg: Option<String>,
     default_bg: Option<String>,
+    pending_anchors: Vec<String>,
+    rendered_rows: usize,
 }
 
 impl Default for ParserState {
@@ -140,12 +145,43 @@ impl Default for ParserState {
             default_align: MicronAlign::Left,
             default_fg: None,
             default_bg: None,
+            pending_anchors: Vec::new(),
+            rendered_rows: 0,
         }
     }
 }
 
 pub struct MicronParser;
 
+fn rendered_row_count(block: &MicronBlock) -> usize {
+    match block {
+        MicronBlock::Comment(_) => 0,
+        MicronBlock::Table {
+            rows,
+            has_separator,
+            ..
+        } => rows.len() + if *has_separator { 4 } else { 3 },
+        _ => 1,
+    }
+}
+
+fn push_block(
+    doc: &mut MicronDocument,
+    state: &mut ParserState,
+    block: MicronBlock,
+    is_heading: bool,
+) {
+    let row_index = state.rendered_rows;
+    let row_count = rendered_row_count(&block);
+    for anchor in state.pending_anchors.drain(..) {
+        doc.anchors.entry(anchor).or_insert(row_index);
+    }
+    if is_heading {
+        doc.header_blocks.push(row_index);
+    }
+    doc.blocks.push(block);
+    state.rendered_rows += row_count;
+}
 impl MicronParser {
     pub fn parse(input: &str) -> MicronDocument {
         let mut doc = MicronDocument::default();
@@ -163,8 +199,9 @@ impl MicronParser {
 
             if state.table_mode {
                 if Self::is_table_toggle(line) {
-                    let block = Self::render_table(&state);
-                    doc.blocks.push(block);
+                    if let Some(block) = Self::render_table(&state) {
+                        push_block(&mut doc, &mut state, block, false);
+                    }
                     state.table_mode = false;
                     state.table_buffer.clear();
                     state.table_align = None;
@@ -182,15 +219,20 @@ impl MicronParser {
 
             if state.literal {
                 let content = if line == "\\`=" { "`=" } else { line };
-                doc.blocks.push(MicronBlock::Literal {
-                    content: content.to_string(),
-                });
+                push_block(
+                    &mut doc,
+                    &mut state,
+                    MicronBlock::Literal {
+                        content: content.to_string(),
+                    },
+                    false,
+                );
                 continue;
             }
 
             let line = line.trim_end();
             if line.is_empty() {
-                doc.blocks.push(MicronBlock::Blank);
+                push_block(&mut doc, &mut state, MicronBlock::Blank, false);
                 continue;
             }
 
@@ -208,7 +250,7 @@ impl MicronParser {
             if line.starts_with("`{") && line.ends_with('}') {
                 let inner = &line[2..line.len() - 1];
                 if let Some(block) = Self::parse_partial(inner) {
-                    doc.blocks.push(block);
+                    push_block(&mut doc, &mut state, block, false);
                 }
                 continue;
             }
@@ -218,10 +260,15 @@ impl MicronParser {
                 let rest = &line[1..];
                 if !rest.is_empty() {
                     let segments = Self::parse_inline(rest, &mut state);
-                    doc.blocks.push(MicronBlock::Text {
-                        segments,
-                        depth: state.depth,
-                    });
+                    if !segments.is_empty() {
+                        let depth = state.depth;
+                        push_block(
+                            &mut doc,
+                            &mut state,
+                            MicronBlock::Text { segments, depth },
+                            false,
+                        );
+                    }
                 }
                 continue;
             }
@@ -234,14 +281,30 @@ impl MicronParser {
                     if rest.contains("`<") {
                         let segments = Self::parse_inline(rest, &mut state);
                         state.style = saved_style;
-                        doc.blocks.push(MicronBlock::Text {
-                            segments,
-                            depth: state.depth,
-                        });
+                        if !segments.is_empty() {
+                            let depth = state.depth;
+                            push_block(
+                                &mut doc,
+                                &mut state,
+                                MicronBlock::Text { segments, depth },
+                                false,
+                            );
+                        }
                     } else {
                         let segments = Self::parse_inline(rest, &mut state);
                         state.style = saved_style;
-                        doc.blocks.push(MicronBlock::Heading { level: 1, segments });
+                        if !segments.is_empty() {
+                            let slug = Self::slugify_micron(rest);
+                            if !slug.is_empty() {
+                                state.pending_anchors.push(slug);
+                            }
+                            push_block(
+                                &mut doc,
+                                &mut state,
+                                MicronBlock::Heading { level: 1, segments },
+                                true,
+                            );
+                        }
                     }
                 }
                 continue;
@@ -256,18 +319,37 @@ impl MicronParser {
                     let saved_style = state.style.clone();
                     let segments = Self::parse_inline(line, &mut state);
                     state.style = saved_style;
-                    doc.blocks.push(MicronBlock::Text {
-                        segments,
-                        depth: state.depth,
-                    });
+                    if !segments.is_empty() {
+                        let current_depth = state.depth;
+                        push_block(
+                            &mut doc,
+                            &mut state,
+                            MicronBlock::Text {
+                                segments,
+                                depth: current_depth,
+                            },
+                            false,
+                        );
+                    }
                 } else {
                     let saved_style = state.style.clone();
                     let segments = Self::parse_inline(rest, &mut state);
                     state.style = saved_style;
-                    doc.blocks.push(MicronBlock::Heading {
-                        level: depth,
-                        segments,
-                    });
+                    if !segments.is_empty() {
+                        let slug = Self::slugify_micron(rest);
+                        if !slug.is_empty() {
+                            state.pending_anchors.push(slug);
+                        }
+                        push_block(
+                            &mut doc,
+                            &mut state,
+                            MicronBlock::Heading {
+                                level: depth,
+                                segments,
+                            },
+                            true,
+                        );
+                    }
                 }
                 continue;
             }
@@ -278,7 +360,12 @@ impl MicronParser {
                 } else {
                     None
                 };
-                doc.blocks.push(MicronBlock::Divider { char: ch });
+                push_block(
+                    &mut doc,
+                    &mut state,
+                    MicronBlock::Divider { char: ch },
+                    false,
+                );
                 continue;
             }
 
@@ -288,15 +375,21 @@ impl MicronParser {
                 line
             };
             let segments = Self::parse_inline(content, &mut state);
-            doc.blocks.push(MicronBlock::Text {
-                segments,
-                depth: state.depth,
-            });
+            if !segments.is_empty() {
+                let depth = state.depth;
+                push_block(
+                    &mut doc,
+                    &mut state,
+                    MicronBlock::Text { segments, depth },
+                    false,
+                );
+            }
         }
 
         if state.table_mode && !state.table_buffer.is_empty() {
-            let block = Self::render_table(&state);
-            doc.blocks.push(block);
+            if let Some(block) = Self::render_table(&state) {
+                push_block(&mut doc, &mut state, block, false);
+            }
         }
 
         doc.default_fg = state.default_fg.clone();
@@ -347,16 +440,10 @@ impl MicronParser {
         }
     }
 
-    fn render_table(state: &ParserState) -> MicronBlock {
+    fn render_table(state: &ParserState) -> Option<MicronBlock> {
         let buffer = &state.table_buffer;
         if buffer.len() < 2 {
-            return MicronBlock::Table {
-                align: state.table_align,
-                max_width: state.table_max_width,
-                headers: Vec::new(),
-                rows: Vec::new(),
-                has_separator: false,
-            };
+            return None;
         }
 
         let parse_row = |line: &str| -> Vec<String> {
@@ -386,13 +473,13 @@ impl MicronParser {
             }
         }
 
-        MicronBlock::Table {
+        Some(MicronBlock::Table {
             align: state.table_align,
             max_width: state.table_max_width,
             headers,
             rows,
             has_separator,
-        }
+        })
     }
 
     fn parse_partial(input: &str) -> Option<MicronBlock> {
@@ -432,6 +519,77 @@ impl MicronParser {
             fields,
             partial_id,
         })
+    }
+
+    fn slugify_micron(input: &str) -> String {
+        let mut stripped = String::new();
+        let mut chars = input.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '`' {
+                stripped.push(c);
+                continue;
+            }
+            let Some(command) = chars.peek().copied() else {
+                stripped.push(c);
+                break;
+            };
+            if command == ':' {
+                chars.next();
+                while chars
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                {
+                    chars.next();
+                }
+                continue;
+            }
+            if command == 'F' || command == 'B' {
+                chars.next();
+                let truecolor = chars.peek() == Some(&'T');
+                if truecolor {
+                    chars.next();
+                }
+                let count = if truecolor { 6 } else { 3 };
+                let mut color = String::new();
+                for _ in 0..count {
+                    if let Some(value) = chars.peek().copied() {
+                        if value.is_ascii_hexdigit() {
+                            color.push(value);
+                            chars.next();
+                        }
+                    }
+                }
+                if color.len() == count {
+                    continue;
+                }
+                stripped.push('`');
+                stripped.push(command);
+                if truecolor {
+                    stripped.push('T');
+                }
+                stripped.push_str(&color);
+                continue;
+            }
+            if "!*_=fbacrl`<>{".contains(command) {
+                chars.next();
+                continue;
+            }
+            stripped.push('`');
+        }
+        let mut slug = String::new();
+        let mut separator = false;
+        for c in stripped.chars() {
+            if c.is_ascii_alphanumeric() {
+                if separator && !slug.is_empty() {
+                    slug.push('-');
+                }
+                slug.push(c.to_ascii_lowercase());
+                separator = false;
+            } else {
+                separator = true;
+            }
+        }
+        slug
     }
 
     fn parse_inline(input: &str, state: &mut ParserState) -> Vec<InlineSegment> {
@@ -544,6 +702,21 @@ impl MicronParser {
                         let field = Self::consume_field(&mut chars);
                         flush_text(&mut segments, &mut current_text, &state.style);
                         segments.push(field);
+                        mode = InlineMode::Text;
+                    }
+                    ':' => {
+                        let mut anchor = String::new();
+                        while chars
+                            .peek()
+                            .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                        {
+                            if let Some(value) = chars.next() {
+                                anchor.push(value);
+                            }
+                        }
+                        if !anchor.is_empty() {
+                            state.pending_anchors.push(anchor);
+                        }
                         mode = InlineMode::Text;
                     }
                     _ => {
@@ -965,6 +1138,21 @@ mod tests {
             MicronBlock::Heading { level, .. } => assert_eq!(*level, 3),
             _ => panic!("expected Heading level 3"),
         }
+    }
+
+    #[test]
+    fn test_parse_explicit_and_heading_anchors() {
+        let doc = MicronParser::parse(
+            "`:intro\nWelcome\n> First `!Section`\nBefore `:target inline\n`:target Duplicate ignored\n> Café & More\n`t\nName | Value\n--- | ---\none | 1\ntwo | 2\n`t\n> After Table",
+        );
+
+        assert_eq!(doc.anchors.get("intro"), Some(&0));
+        assert_eq!(doc.anchors.get("first-section"), Some(&1));
+        assert_eq!(doc.anchors.get("target"), Some(&2));
+        assert_eq!(doc.anchors.get("caf-more"), Some(&4));
+        assert_eq!(doc.anchors.get("after-table"), Some(&11));
+        assert_eq!(doc.header_blocks, vec![1, 4, 11]);
+        assert_eq!(doc.blocks.len(), 7);
     }
 
     #[test]
