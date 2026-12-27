@@ -12,15 +12,14 @@ use tracing::{debug, info, warn};
 
 use crate::rrc::{
     decode_envelope, get_map, get_u64, map_get, map_get_bytes, map_get_map, map_get_str,
-    RRCManager, RrcEvent, B_RES_ID, B_RES_KIND, B_RES_SIZE, K_BODY, K_T, RES_KIND_MOTD,
-    RES_KIND_NOTICE, T_RESOURCE_ENVELOPE,
+    RRCManager, ResourceLimit, RrcEvent, B_RES_ID, B_RES_KIND, B_RES_SIZE, K_BODY, K_T,
+    RES_KIND_MOTD, RES_KIND_NOTICE, T_RESOURCE_ENVELOPE,
 };
 
 const PATH_REQUEST_TIMEOUT_SECS: f64 = 5.0;
 const IDENTITY_RECALL_TIMEOUT_SECS: f64 = 20.0;
 const HELLO_MAX_ATTEMPTS: u32 = 5;
 const HELLO_RETRY_INTERVAL_SECS: f64 = 3.0;
-const RESOURCE_MAX_SIZE: u64 = 262_144;
 const RESOURCE_EXPECTATION_TTL_SECS: f64 = 30.0;
 
 #[derive(Debug, Clone)]
@@ -161,6 +160,7 @@ pub enum WorkerCommand {
 }
 
 struct WorkerState {
+    resource_limit: ResourceLimit,
     manager: Arc<Mutex<RRCManager>>,
     node: Arc<RnsNode>,
     identity_prv: [u8; 64],
@@ -175,6 +175,7 @@ struct WorkerState {
 
 #[derive(Clone)]
 pub struct RrcWorker {
+    resource_limit: ResourceLimit,
     tx: mpsc::UnboundedSender<WorkerCommand>,
     hub_links: Arc<Mutex<HashMap<[u8; 16], HubLink>>>,
     manager: Arc<Mutex<RRCManager>>,
@@ -192,12 +193,14 @@ impl RrcWorker {
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
 
+        let resource_limit = manager.resource_limit.clone();
         let manager = Arc::new(Mutex::new(manager));
         let hub_links = Arc::new(Mutex::new(HashMap::new()));
         let pending_resource_expectations = Arc::new(Mutex::new(HashMap::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_notify = Arc::new(Notify::new());
         let state = WorkerState {
+            resource_limit: resource_limit.clone(),
             manager: manager.clone(),
             node,
             identity_prv,
@@ -211,6 +214,7 @@ impl RrcWorker {
         };
 
         let worker = Self {
+            resource_limit,
             tx,
             hub_links,
             manager,
@@ -285,6 +289,7 @@ impl RrcWorker {
 
     pub fn on_link_data(&self, link_id: [u8; 16], data: Vec<u8>) {
         register_pending_resource(
+            &self.resource_limit,
             &self.hub_links,
             &self.pending_resource_expectations,
             link_id,
@@ -302,6 +307,7 @@ impl RrcWorker {
 
     pub fn on_resource_accept_query(&self, link_id: [u8; 16], size: u64) -> bool {
         accepts_announced_resource(
+            &self.resource_limit,
             &self.hub_links,
             &self.pending_resource_expectations,
             link_id,
@@ -336,6 +342,7 @@ fn announced_resource_size(data: &[u8]) -> Option<u64> {
 }
 
 fn register_pending_resource(
+    limit: &ResourceLimit,
     hub_links: &Mutex<HashMap<[u8; 16], HubLink>>,
     pending_resources: &Mutex<HashMap<[u8; 16], Vec<PendingResourceExpectation>>>,
     link_id: [u8; 16],
@@ -351,7 +358,7 @@ fn register_pending_resource(
     let Some(size) = announced_resource_size(data) else {
         return;
     };
-    if size > RESOURCE_MAX_SIZE {
+    if !limit.accepts(size) {
         return;
     }
     let mut pending = pending_resources.lock().unwrap_or_else(|e| e.into_inner());
@@ -395,12 +402,13 @@ fn clear_pending_resources(
 }
 
 fn accepts_announced_resource(
+    limit: &ResourceLimit,
     hub_links: &Mutex<HashMap<[u8; 16], HubLink>>,
     pending_resources: &Mutex<HashMap<[u8; 16], Vec<PendingResourceExpectation>>>,
     link_id: [u8; 16],
     size: u64,
 ) -> bool {
-    if size > RESOURCE_MAX_SIZE {
+    if !limit.accepts(size) {
         return false;
     }
     {
@@ -926,6 +934,10 @@ fn handle_link_data(state: &mut WorkerState, link_id: [u8; 16], data: Vec<u8>) {
                 encoding,
                 room,
             } => {
+                if !state.resource_limit.accepts(size) {
+                    remove_pending_resource(&state.pending_resource_expectations, link_id, size);
+                    continue;
+                }
                 debug!(
                     "RrcWorker: expecting resource {} ({}, {} bytes)",
                     hex::encode(&resource_id),
@@ -1128,6 +1140,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         (
             RrcWorker {
+                resource_limit: manager.resource_limit.clone(),
                 tx,
                 hub_links: Arc::new(Mutex::new(HashMap::new())),
                 pending_resource_expectations: Arc::new(Mutex::new(HashMap::new())),
@@ -1213,36 +1226,35 @@ mod tests {
         let pending_resources = Mutex::new(HashMap::new());
 
         assert!(accepts_announced_resource(
+            &ResourceLimit::default(),
             &hub_links,
             &pending_resources,
             link_id,
             100
         ));
         assert!(!accepts_announced_resource(
+            &ResourceLimit::default(),
             &hub_links,
             &pending_resources,
             link_id,
             99
         ));
         assert!(!accepts_announced_resource(
+            &ResourceLimit::default(),
             &hub_links,
             &pending_resources,
             [8u8; 16],
             100
         ));
         assert!(!accepts_announced_resource(
+            &ResourceLimit::default(),
             &hub_links,
             &pending_resources,
             link_id,
-            RESOURCE_MAX_SIZE + 1
+            262_145
         ));
     }
-    #[test]
-    fn test_resource_accept_query_observes_queued_announcement() {
-        let link_id = [7u8; 16];
-        let hub_hash = [0xAA; 16];
-        let (worker, _rx) = make_worker_for_hub(hub_hash);
-        worker.on_link_established(link_id, hub_hash, 0.1);
+    fn resource_announcement(size: u64) -> Vec<u8> {
         let body = ciborium::value::Value::Map(vec![
             (
                 ciborium::value::Value::from(B_RES_ID),
@@ -1254,7 +1266,7 @@ mod tests {
             ),
             (
                 ciborium::value::Value::from(B_RES_SIZE),
-                ciborium::value::Value::from(42u64),
+                ciborium::value::Value::from(size),
             ),
         ]);
         let envelope = make_envelope(
@@ -1266,12 +1278,43 @@ mod tests {
             None,
             None,
         );
+        encode_envelope(&envelope)
+    }
 
-        worker.on_link_data(link_id, encode_envelope(&envelope));
+    #[test]
+    fn configured_limit_applies_to_queued_announcements() {
+        let link_id = [7; 16];
+        let hub_hash = [0xAA; 16];
+        let (worker, _rx) = make_worker_for_hub(hub_hash);
+        worker.on_link_established(link_id, hub_hash, 0.1);
+        let manager = worker.manager();
+        worker.on_link_data(link_id, resource_announcement(524_288));
+        manager
+            .lock()
+            .unwrap()
+            .set_max_accepted_resource_size_kib(512);
+        assert!(!worker.on_resource_accept_query(link_id, 524_288));
+        worker.on_link_data(link_id, resource_announcement(524_288));
+        assert!(worker.on_resource_accept_query(link_id, 524_288));
+        assert!(!worker.on_resource_accept_query(link_id, 524_289));
+        manager
+            .lock()
+            .unwrap()
+            .set_max_accepted_resource_size_kib(0);
+        assert!(!worker.on_resource_accept_query(link_id, 524_288));
+    }
+
+    #[test]
+    fn test_resource_accept_query_observes_queued_announcement() {
+        let link_id = [7u8; 16];
+        let hub_hash = [0xAA; 16];
+        let (worker, _rx) = make_worker_for_hub(hub_hash);
+        worker.on_link_established(link_id, hub_hash, 0.1);
+        worker.on_link_data(link_id, resource_announcement(42));
 
         assert!(worker.on_resource_accept_query(link_id, 42));
         worker.on_link_closed(link_id);
-        worker.on_link_data(link_id, encode_envelope(&envelope));
+        worker.on_link_data(link_id, resource_announcement(42));
         assert!(!worker.on_resource_accept_query(link_id, 42));
     }
     #[test]

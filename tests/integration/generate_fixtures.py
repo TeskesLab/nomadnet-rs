@@ -28,10 +28,11 @@ UTIL_PATH = os.path.join(NOMADNET_DIR, "util.py")
 cbor = None
 sanitize_name = None
 strip_modifiers = None
+strip_control_re = None
 
 
 def _init_nomadnet_modules():
-    global cbor, sanitize_name, strip_modifiers
+    global cbor, sanitize_name, strip_modifiers, strip_control_re
     sys.path.insert(0, VENDOR_DIR)
     import cbor as _cbor
     cbor = _cbor
@@ -40,6 +41,7 @@ def _init_nomadnet_modules():
     spec.loader.exec_module(util_mod)
     sanitize_name = util_mod.sanitize_name
     strip_modifiers = util_mod.strip_modifiers
+    strip_control_re = util_mod.STRIP_CONTROL_RE
 
 def parse_args():
     import argparse
@@ -107,6 +109,12 @@ def make_envelope(msg_type, src, room=None, body=None, nick=None, mid=None, ts=N
 # ─── RRC Fixtures ────────────────────────────────────────────────────────
 def generate_rrc(out):
     rrc_dir = os.path.join(out, "rrc")
+    limits = []
+    for kib in (None, 0, 1, 512):
+        maximum = 262144 if kib is None else kib * 1024
+        for size in sorted({0, 1, maximum, maximum + 1, max(0, maximum - 1)}):
+            limits.append([kib, size, not (maximum <= 0 or size > maximum)])
+    write_file(os.path.join(rrc_dir, "resource_limits.json"), json.dumps(limits) + "\n")
     src = b"\xaa\xbb\xcc\xdd" * 4  # 16-byte identity hash
 
     # HELLO
@@ -517,6 +525,17 @@ def generate_util(out):
         })
 
     write_file(os.path.join(u_dir, "util_cases.json"), json.dumps(results, indent=2, ensure_ascii=False))
+
+    controls = [
+        "a\x00\x01\x08\x0b\x0c\x0e\x1bb\x1fc",
+        "A\x7f\x80\x85\x9fB",
+        "a\u200b\u200f\u202a\u202e\u2060\u206f\ufeff\ufff0\ufff8b",
+        "a\tb\nc",
+        "\x00  café  \x1b",
+        "\x00\x7f\x9f",
+    ]
+    pairs = [(text, strip_control_re.sub('', text).strip()) for text in controls]
+    write_file(os.path.join(u_dir, "strip_controls.json"), json.dumps(pairs, indent=2))
 
 
 # ─── Main ────────────────────────────────────────────────────────────────

@@ -95,12 +95,13 @@ pub fn strip_modifiers(text: Option<&str>) -> Option<String> {
     let mut result = strip_variation_selectors(&result);
     result = strip_zero_width_joiners(&result);
     result = normalize_crlf(&result);
+    result.retain(|ch| !is_control_char(ch));
 
     let trimmed = result.trim();
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.replace('\x00', ""))
+        Some(trimmed.to_owned())
     }
 }
 
@@ -378,6 +379,15 @@ mod tests {
     fn strip_modifiers_empty_returns_none() {
         assert_eq!(strip_modifiers(Some("")), None);
         assert_eq!(strip_modifiers(Some("   ")), None);
+    }
+
+    #[test]
+    fn strip_modifiers_filters_controls_before_trimming() {
+        assert_eq!(strip_modifiers(Some("\x00 \x1b\u{9f}")), None);
+        assert_eq!(
+            strip_modifiers(Some("\x1b a\r\nb\t\x7fc \x00")).as_deref(),
+            Some("a\nb\tc")
+        );
     }
 
     #[test]

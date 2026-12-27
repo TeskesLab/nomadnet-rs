@@ -563,3 +563,21 @@ fn test_encode_rust_decode_python_roundtrip_all_types() {
         );
     }
 }
+
+#[test]
+fn resource_limits_match_python() {
+    let cases: Vec<(Option<u64>, u64, bool)> =
+        serde_json::from_slice(&load_fixture("resource_limits.json")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    for (kib, size, expected) in cases {
+        let mut manager = make_test_mgr(tmp.path().to_path_buf());
+        if let Some(kib) = kib {
+            manager.set_max_accepted_resource_size_kib(kib);
+        }
+        assert_eq!(
+            manager.accepts_resource_size(size),
+            expected,
+            "{kib:?} KiB, {size} bytes"
+        );
+    }
+}

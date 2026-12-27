@@ -1,0 +1,1 @@
+[[null, 0, true], [null, 1, true], [null, 262143, true], [null, 262144, true], [null, 262145, false], [0, 0, false], [0, 1, false], [1, 0, true], [1, 1, true], [1, 1023, true], [1, 1024, true], [1, 1025, false], [512, 0, true], [512, 1, true], [512, 524287, true], [512, 524288, true], [512, 524289, false]]

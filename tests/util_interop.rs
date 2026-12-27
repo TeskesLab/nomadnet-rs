@@ -90,3 +90,16 @@ fn test_strip_modifiers_combining_marks_removed() {
         "combining accents should be stripped"
     );
 }
+
+#[test]
+fn strip_modifiers_matches_python_control_filter() {
+    let cases: Vec<(String, String)> =
+        serde_json::from_str(include_str!("fixtures/util/strip_controls.json")).unwrap();
+    for (input, expected) in cases {
+        assert_eq!(
+            strip_modifiers(Some(&input)),
+            (!expected.is_empty()).then_some(expected),
+            "input={input:?}"
+        );
+    }
+}

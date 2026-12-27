@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ciborium::value::Value;
@@ -1531,7 +1532,24 @@ impl RRCHubState {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ResourceLimit(Arc<AtomicU64>);
+
+impl Default for ResourceLimit {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(256 * 1024)))
+    }
+}
+
+impl ResourceLimit {
+    pub(crate) fn accepts(&self, bytes: u64) -> bool {
+        let maximum = self.0.load(Ordering::Relaxed);
+        maximum != 0 && bytes <= maximum
+    }
+}
+
 pub struct RRCManager {
+    pub(crate) resource_limit: ResourceLimit,
     hubs: Vec<RRCHubState>,
     active_hub_hash: Option<Vec<u8>>,
     active_room: Option<String>,
@@ -1569,11 +1587,22 @@ impl RRCManager {
             active_room: None,
             storage_path,
             history_per_room_cap: None,
+            resource_limit: ResourceLimit::default(),
             own_hash,
             nickname_fn,
             loaded: false,
             loading: false,
         }
+    }
+
+    pub fn set_max_accepted_resource_size_kib(&mut self, kib: u64) {
+        self.resource_limit
+            .0
+            .store(kib.saturating_mul(1024), Ordering::Relaxed);
+    }
+
+    pub fn accepts_resource_size(&self, bytes: u64) -> bool {
+        self.resource_limit.accepts(bytes)
     }
 
     pub fn set_history_per_room_cap(&mut self, cap: Option<usize>) {
