@@ -581,3 +581,28 @@ fn resource_limits_match_python() {
         );
     }
 }
+
+#[test]
+fn service_notice_packets_match_python_resource_text() {
+    let mut hub = make_test_hub();
+    for command in ["list", "who"] {
+        let events = hub.handle_packet(&load_fixture(&format!("{command}_notice.cbor")));
+        let text = String::from_utf8(load_fixture(&format!("{command}_resource.bin"))).unwrap();
+        assert_eq!(hub.notices.last().unwrap().text, text);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                RrcEvent::RoomList { .. } | RrcEvent::WhoReply { .. },
+                RrcEvent::Notice { .. }
+            ]
+        ));
+    }
+    assert_eq!(
+        hub.available_rooms["general"].as_deref(),
+        Some("General chat")
+    );
+    assert_eq!(hub.available_rooms["random"], None);
+    let peer = hex::decode("bb00aaff00112233445566778899aabb").unwrap();
+    assert!(hub.members["general"].contains(&peer));
+    assert_eq!(hub.nicks[&peer], "Alice");
+}

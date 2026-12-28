@@ -650,6 +650,57 @@ impl RRCHubState {
         self.clean_ephemeral_history_if_due(now_ms());
     }
 
+    pub(crate) fn process_notice_text(&mut self, body: &str, events: &mut Vec<RrcEvent>) -> bool {
+        let parsed_list = parse_room_list_notice(body);
+        if let Some(rooms) = parsed_list {
+            self.available_rooms = rooms.clone();
+            let silent = self.silent_list_pending > 0;
+            if silent {
+                self.silent_list_pending = self.silent_list_pending.saturating_sub(1);
+            }
+            events.push(RrcEvent::RoomList {
+                hub_hash: self.hub_hash.clone(),
+                rooms,
+            });
+            if silent {
+                return true;
+            }
+        }
+
+        let parsed_who = parse_who_notice(body);
+        if let Some((who_room, who_entries)) = parsed_who {
+            let members = self.members.entry(who_room.clone()).or_default();
+            for (nick, hash_hex) in &who_entries {
+                let hash_bytes = match hex::decode(hash_hex) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                if nick.is_none() {
+                    members.insert(hash_bytes);
+                    continue;
+                }
+                for ph in members.iter() {
+                    if ph.starts_with(&hash_bytes) {
+                        self.nicks
+                            .insert(ph.clone(), nick.as_ref().unwrap().clone());
+                        break;
+                    }
+                }
+            }
+            let silent_who = self.silent_who_rooms.remove(&who_room);
+            events.push(RrcEvent::WhoReply {
+                hub_hash: self.hub_hash.clone(),
+                room: who_room,
+                members: who_entries,
+            });
+            if silent_who {
+                return true;
+            }
+        }
+
+        false
+    }
+
     pub fn handle_packet(&mut self, data: &[u8]) -> Vec<RrcEvent> {
         let mut events = Vec::new();
         let env = match decode_envelope(data) {
@@ -936,51 +987,8 @@ impl RRCHubState {
                 };
                 let room_raw = map_get_str(pairs, K_ROOM);
 
-                let parsed_list = parse_room_list_notice(body);
-                if let Some(rooms) = parsed_list {
-                    self.available_rooms = rooms.clone();
-                    let silent = self.silent_list_pending > 0;
-                    if silent {
-                        self.silent_list_pending = self.silent_list_pending.saturating_sub(1);
-                    }
-                    events.push(RrcEvent::RoomList {
-                        hub_hash: self.hub_hash.clone(),
-                        rooms,
-                    });
-                    if silent {
-                        return events;
-                    }
-                }
-
-                let parsed_who = parse_who_notice(body);
-                if let Some((who_room, who_entries)) = parsed_who {
-                    let members = self.members.entry(who_room.clone()).or_default();
-                    for (nick, hash_hex) in &who_entries {
-                        let hash_bytes = match hex::decode(hash_hex) {
-                            Ok(b) => b,
-                            Err(_) => continue,
-                        };
-                        if nick.is_none() {
-                            members.insert(hash_bytes);
-                            continue;
-                        }
-                        for ph in members.iter() {
-                            if ph.starts_with(&hash_bytes) {
-                                self.nicks
-                                    .insert(ph.clone(), nick.as_ref().unwrap().clone());
-                                break;
-                            }
-                        }
-                    }
-                    let silent_who = self.silent_who_rooms.remove(&who_room);
-                    events.push(RrcEvent::WhoReply {
-                        hub_hash: self.hub_hash.clone(),
-                        room: who_room,
-                        members: who_entries,
-                    });
-                    if silent_who {
-                        return events;
-                    }
+                if self.process_notice_text(body, &mut events) {
+                    return events;
                 }
 
                 let room = room_raw.map(normalize_room);
@@ -2255,6 +2263,24 @@ mod tests {
             e,
             RrcEvent::Error { room, text, .. } if room.as_deref() == Some("locked") && text == "room requires key"
         )));
+    }
+
+    #[test]
+    fn service_notices_consume_silent_requests_once() {
+        let mut hub = make_test_hub();
+        hub.silent_list_pending = 1;
+        hub.silent_who_rooms.insert("general".into());
+        let mut events = Vec::new();
+        for text in [
+            include_str!("../tests/fixtures/rrc/list_resource.bin"),
+            include_str!("../tests/fixtures/rrc/who_resource.bin"),
+        ] {
+            assert!(hub.process_notice_text(text, &mut events));
+            assert!(!hub.process_notice_text(text, &mut events));
+        }
+        assert_eq!(events.len(), 4);
+        assert!(hub.available_rooms.contains_key("general"));
+        assert_eq!(hub.members["general"].len(), 1);
     }
 
     #[test]

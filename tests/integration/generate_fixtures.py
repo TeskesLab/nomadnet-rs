@@ -159,6 +159,15 @@ def generate_rrc(out):
     notice = make_envelope(T_NOTICE, src, room="general", body="alice joined the room")
     write_file(os.path.join(rrc_dir, "rrc_notice.cbor"), cbor_encode(notice))
 
+    replies = {
+        "list": "Registered public rooms:\ngeneral - General chat\n#random",
+        "who": "members in general: bb00aaff00112233445566778899aabb, Alice (bb00aaff0011)",
+    }
+    for command, text in replies.items():
+        packet = make_envelope(T_NOTICE, src, room="general", body=text)
+        write_file(os.path.join(rrc_dir, f"{command}_notice.cbor"), cbor_encode(packet))
+        write_file(os.path.join(rrc_dir, f"{command}_resource.bin"), text.encode("utf-8"))
+
     motd_notice = make_envelope(T_NOTICE, src, body="Welcome to TestHub")
     write_file(os.path.join(rrc_dir, "rrc_motd_notice.cbor"), cbor_encode(motd_notice))
 
