@@ -982,6 +982,8 @@ fn apply_resource_text(
 ) {
     if kind == RES_KIND_MOTD {
         hub.motd = Some(text.clone());
+    } else if hub.process_notice_text(&text, &mut Vec::new()) {
+        return;
     }
     hub.record_notice(crate::rrc::RRCMessage {
         kind: "notice".to_string(),
@@ -1595,5 +1597,34 @@ mod tests {
         assert_eq!(hub.motd.as_deref(), Some("Welcome from resource"));
         assert_eq!(hub.notices.last().unwrap().text, "Welcome from resource");
         assert_eq!(hub.notices.last().unwrap().room, None);
+    }
+
+    #[test]
+    fn service_notice_resources_update_state_and_history() {
+        let mut hub = make_hub();
+        let list = include_str!("../tests/fixtures/rrc/list_resource.bin");
+        let who = include_str!("../tests/fixtures/rrc/who_resource.bin");
+        apply_resource_text(&mut hub, RES_KIND_MOTD, None, list.into());
+        assert!(hub.available_rooms.is_empty());
+        for text in [list, who, "ordinary notice"] {
+            apply_resource_text(
+                &mut hub,
+                RES_KIND_NOTICE,
+                Some("general".into()),
+                text.into(),
+            );
+        }
+        assert_eq!(
+            hub.available_rooms["general"].as_deref(),
+            Some("General chat")
+        );
+        assert_eq!(hub.available_rooms["random"], None);
+        let peer = hex::decode("bb00aaff00112233445566778899aabb").unwrap();
+        assert!(hub.members["general"].contains(&peer));
+        assert_eq!(hub.nicks[&peer], "Alice");
+        assert_eq!(hub.motd.as_deref(), Some(list));
+        assert_eq!(hub.notices.len(), 4);
+        assert_eq!(hub.messages["general"].len(), 3);
+        assert_eq!(hub.notices.last().unwrap().text, "ordinary notice");
     }
 }
