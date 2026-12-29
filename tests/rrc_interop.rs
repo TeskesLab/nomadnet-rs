@@ -606,3 +606,75 @@ fn service_notice_packets_match_python_resource_text() {
     assert!(hub.members["general"].contains(&peer));
     assert_eq!(hub.nicks[&peer], "Alice");
 }
+
+fn who_packets() -> Vec<Vec<u8>> {
+    let packets: Vec<String> = serde_json::from_slice(&load_fixture("who_prefix.json")).unwrap();
+    packets.iter().map(|s| hex::decode(s).unwrap()).collect()
+}
+
+#[test]
+fn who_prefix_promotes_without_duplicates() {
+    let packets = who_packets();
+    for (i, name) in [(1, "Alice"), (2, "Bob"), (3, "Carol")] {
+        let mut hub = make_test_hub();
+        hub.handle_packet(&packets[0]);
+        assert!(hub.get_members("general").contains(&[0xab; 6].as_slice()));
+        assert_eq!(hub.display_name_for(&[0xab; 6]), "Alice");
+        assert_eq!(hub.members["general"].len(), 1);
+        assert!(hub.members["general"].contains(&[0xcd; 32][..]));
+        hub.handle_packet(&packets[i]);
+        assert_eq!(hub.display_name_for(&[0xab; 32]), name);
+        assert!(!hub.nicks.contains_key(&[0xab; 6][..]));
+        hub.handle_packet(&packets[0]);
+        assert_eq!(hub.display_name_for(&[0xab; 32]), "Alice");
+        assert_eq!(
+            hub.get_members("general").len(),
+            hub.members["general"].len()
+        );
+    }
+}
+
+#[test]
+fn who_prefix_cleanup() {
+    let packets = who_packets();
+    for i in 4..=7 {
+        let mut hub = make_test_hub();
+        hub.handle_packet(&packets[0]);
+        match i {
+            6 => hub.remove_room("general"),
+            7 => hub.reset_on_disconnect(),
+            _ => {
+                hub.handle_packet(&packets[i]);
+            }
+        }
+        assert!(!hub.get_members("general").contains(&[0xab; 6].as_slice()));
+        assert!(!hub.nicks.contains_key(&[0xab; 6][..]));
+        if i < 6 {
+            assert_eq!(hub.get_members("general"), vec![&[0xcd; 32][..]]);
+        }
+    }
+}
+
+#[test]
+fn who_prefix_shared_across_rooms() {
+    let packets = who_packets();
+    let mut hub = make_test_hub();
+    hub.handle_packet(&packets[0]);
+    let other = nomadnet_rs::rrc::make_envelope(
+        T_NOTICE,
+        &[0; 16],
+        None,
+        Some(Value::Text("members in other: Alice (abababababab)".into())),
+        None,
+        None,
+        None,
+    );
+    hub.handle_packet(&encode_envelope(&other));
+    hub.build_part("general");
+    hub.handle_packet(&packets[4]);
+    assert!(hub.get_members("general").is_empty());
+    assert_eq!(hub.get_members("other"), vec![&[0xab; 6][..]]);
+    assert_eq!(hub.display_name_for(&[0xab; 6]), "Alice");
+    hub.remove_room("other");
+    assert!(!hub.nicks.contains_key(&[0xab; 6][..]));
+}

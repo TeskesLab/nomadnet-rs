@@ -109,6 +109,18 @@ def make_envelope(msg_type, src, room=None, body=None, nick=None, mid=None, ts=N
 # ─── RRC Fixtures ────────────────────────────────────────────────────────
 def generate_rrc(out):
     rrc_dir = os.path.join(out, "rrc")
+    peer = b"\xab" * 32
+    roster = "members in general: Alice (ABABABABABAB), " + "cd" * 32
+    packets = [
+        make_envelope(T_NOTICE, bytes(16), body=roster),
+        make_envelope(T_JOINED, bytes(16), "general", [peer]),
+        make_envelope(T_MSG, peer, "general", "hello", "Bob"),
+        make_envelope(T_ACTION, peer, "general", "waves", "Carol"),
+        make_envelope(T_PARTED, bytes(16), "general", [peer]),
+        make_envelope(T_NOTICE, bytes(16), body="members in general: (none)"),
+    ]
+    write_file(os.path.join(rrc_dir, "who_prefix.json"),
+               json.dumps([cbor_encode(p).hex() for p in packets], indent=2) + "\n")
     limits = []
     for kib in (None, 0, 1, 512):
         maximum = 262144 if kib is None else kib * 1024
