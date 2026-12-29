@@ -355,7 +355,7 @@ fn parse_who_notice(text: &str) -> Option<(String, Vec<WhoEntry>)> {
                 }
             }
         }
-        if part.len() == 32 && part.chars().all(|c| c.is_ascii_hexdigit()) {
+        if matches!(part.len(), 32 | 64) && part.chars().all(|c| c.is_ascii_hexdigit()) {
             entries.push((None, part.to_lowercase()));
         }
     }
@@ -414,6 +414,7 @@ pub struct RRCHubState {
     pub unread_rooms: HashSet<String>,
     pub mention_rooms: HashSet<String>,
     pub members: HashMap<String, HashSet<Vec<u8>>>,
+    prefix_members: HashMap<String, HashSet<Vec<u8>>>,
     pub nicks: HashMap<Vec<u8>, String>,
     pub auto_reconnect: bool,
     pub auto_list: bool,
@@ -477,6 +478,7 @@ impl RRCHubState {
             unread_rooms: HashSet::new(),
             mention_rooms: HashSet::new(),
             members: HashMap::new(),
+            prefix_members: HashMap::new(),
             nicks: HashMap::new(),
             auto_reconnect: false,
             auto_list: false,
@@ -669,22 +671,27 @@ impl RRCHubState {
 
         let parsed_who = parse_who_notice(body);
         if let Some((who_room, who_entries)) = parsed_who {
-            let members = self.members.entry(who_room.clone()).or_default();
+            self.clear_prefixes(&who_room);
+            self.members.entry(who_room.clone()).or_default();
             for (nick, hash_hex) in &who_entries {
-                let hash_bytes = match hex::decode(hash_hex) {
-                    Ok(b) => b,
-                    Err(_) => continue,
-                };
-                if nick.is_none() {
-                    members.insert(hash_bytes);
+                let Ok(hash) = hex::decode(hash_hex) else {
                     continue;
-                }
-                for ph in members.iter() {
-                    if ph.starts_with(&hash_bytes) {
-                        self.nicks
-                            .insert(ph.clone(), nick.as_ref().unwrap().clone());
-                        break;
+                };
+                if let Some(nick) = nick {
+                    let known = self.members[&who_room]
+                        .iter()
+                        .find(|h| h.starts_with(&hash));
+                    if let Some(full) = known {
+                        self.nicks.insert(full.clone(), nick.clone());
+                    } else {
+                        self.prefix_members
+                            .entry(who_room.clone())
+                            .or_default()
+                            .insert(hash.clone());
+                        self.nicks.insert(hash, nick.clone());
                     }
+                } else {
+                    self.add_member(&who_room, &hash);
                 }
             }
             let silent_who = self.silent_who_rooms.remove(&who_room);
@@ -837,11 +844,10 @@ impl RRCHubState {
 
                     self.rooms.insert(room.clone());
                     self.messages.entry(room.clone()).or_default();
-                    let members = self.members.entry(room.clone()).or_default();
                     for h in &body_hashes {
-                        members.insert(h.clone());
+                        self.add_member(&room, h);
                     }
-                    members.insert(self.own_hash.clone());
+                    self.add_member(&room, &self.own_hash.clone());
 
                     if self_join {
                         if !silent {
@@ -892,7 +898,11 @@ impl RRCHubState {
                             members.remove(h);
                         }
                     }
+                    for h in &body_hashes {
+                        self.take_prefix(&room, h);
+                    }
                     if self_part {
+                        self.clear_prefixes(&room);
                         self.rooms.remove(&room);
                         self.members.remove(&room);
                         events.push(RrcEvent::Parted {
@@ -935,7 +945,7 @@ impl RRCHubState {
                     self.nicks.insert(s.clone(), n.clone());
                     if let Some(r) = room_raw {
                         let rn = normalize_room(r);
-                        self.members.entry(rn).or_default().insert(s.clone());
+                        self.add_member(&rn, s);
                     }
                 }
 
@@ -1286,6 +1296,7 @@ impl RRCHubState {
         self.messages.remove(&r);
         self.unread_rooms.remove(&r);
         self.mention_rooms.remove(&r);
+        self.clear_prefixes(&r);
         self.members.remove(&r);
     }
 
@@ -1296,11 +1307,50 @@ impl RRCHubState {
             .unwrap_or_default()
     }
 
+    fn clear_prefixes(&mut self, room: &str) {
+        if let Some(prefixes) = self.prefix_members.remove(room) {
+            for prefix in prefixes {
+                if !self
+                    .prefix_members
+                    .values()
+                    .any(|set| set.contains(&prefix))
+                {
+                    self.nicks.remove(&prefix);
+                }
+            }
+        }
+    }
+
+    fn take_prefix(&mut self, room: &str, hash: &[u8]) -> Option<String> {
+        let prefix = hash.get(..6)?;
+        if !self.prefix_members.get_mut(room)?.remove(prefix) {
+            return None;
+        }
+        if self.prefix_members.values().any(|set| set.contains(prefix)) {
+            self.nicks.get(prefix).cloned()
+        } else {
+            self.nicks.remove(prefix)
+        }
+    }
+
+    fn add_member(&mut self, room: &str, hash: &[u8]) {
+        self.members
+            .entry(room.to_owned())
+            .or_default()
+            .insert(hash.to_vec());
+        if let Some(nick) = self.take_prefix(room, hash) {
+            self.nicks.entry(hash.to_vec()).or_insert(nick);
+        }
+    }
+
     pub fn get_members(&self, room: &str) -> Vec<&[u8]> {
         self.members
             .get(room)
-            .map(|s| s.iter().map(|v| v.as_slice()).collect())
-            .unwrap_or_default()
+            .into_iter()
+            .chain(self.prefix_members.get(room))
+            .flatten()
+            .map(Vec::as_slice)
+            .collect()
     }
 
     pub fn mark_read(&mut self, room: &str) {
@@ -1318,6 +1368,9 @@ impl RRCHubState {
         self.welcomed = false;
         self.motd = None;
         self.members.clear();
+        for room in self.prefix_members.keys().cloned().collect::<Vec<_>>() {
+            self.clear_prefixes(&room);
+        }
         self.pending_joins.clear();
         self.pending_parts.clear();
         self.silent_joins.clear();
