@@ -678,3 +678,40 @@ fn who_prefix_shared_across_rooms() {
     hub.remove_room("other");
     assert!(!hub.nicks.contains_key(&[0xab; 6][..]));
 }
+
+fn load_mixed_history(filter: bool, cap: usize) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut hub = make_test_hub();
+    hub.add_room("general");
+    hub.set_filter_loaded_history(filter);
+    hub.set_per_room_cap(Some(cap));
+    let path = hub.history_path(tmp.path(), "general");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, load_fixture("history_mixed.cbor")).unwrap();
+    hub.load_history(tmp.path());
+    hub.get_messages("general")
+        .iter()
+        .map(|m| m.text.clone())
+        .collect()
+}
+
+#[test]
+fn mixed_history_filters_before_cap() {
+    assert_eq!(
+        load_mixed_history(true, 2),
+        ["Hello from history!", "latest"]
+    );
+}
+
+#[test]
+fn mixed_history_skips_invalid_entries_before_cap() {
+    assert_eq!(
+        load_mixed_history(false, 2),
+        ["latest", "Welcome to TestHub"]
+    );
+}
+
+#[test]
+fn mixed_history_explicit_zero_cap_keeps_nothing() {
+    assert!(load_mixed_history(false, 0).is_empty());
+}

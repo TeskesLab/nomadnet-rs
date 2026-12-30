@@ -1487,33 +1487,23 @@ impl RRCHubState {
                 Ok(d) => d,
                 Err(_) => continue,
             };
-            let cap = self.per_room_cap;
-            let mut window: VecDeque<Value> = if let Some(c) = cap {
-                VecDeque::with_capacity(c)
-            } else {
-                VecDeque::new()
-            };
+            let mut window = VecDeque::new();
             let mut cursor = std::io::Cursor::new(&data);
-            while let Ok(v) = ciborium::de::from_reader::<Value, _>(&mut cursor) {
-                if let Some(c) = cap {
-                    if window.len() >= c {
-                        window.pop_front();
-                    }
+            while let Ok(entry) = ciborium::de::from_reader::<Value, _>(&mut cursor) {
+                let Some(message) = self.msg_from_history_entry(&room, &entry) else {
+                    continue;
+                };
+                if self.filter_loaded_history
+                    && matches!(message.kind.as_str(), "system" | "notice")
+                {
+                    continue;
                 }
-                window.push_back(v);
-            }
-            let mut msgs = Vec::new();
-            for entry in &window {
-                if let Some(message) = self.msg_from_history_entry(&room, entry) {
-                    if self.filter_loaded_history
-                        && matches!(message.kind.as_str(), "system" | "notice")
-                    {
-                        continue;
-                    }
-                    msgs.push(message);
+                window.push_back(message);
+                if self.per_room_cap.is_some_and(|cap| window.len() > cap) {
+                    window.pop_front();
                 }
             }
-            self.messages.insert(room, msgs);
+            self.messages.insert(room, window.into());
         }
     }
 
