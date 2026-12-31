@@ -607,6 +607,32 @@ fn service_notice_packets_match_python_resource_text() {
     assert_eq!(hub.nicks[&peer], "Alice");
 }
 
+#[test]
+fn list_fragments_merge_silently_after_header() {
+    let packets: Vec<String> =
+        serde_json::from_slice(&load_fixture("list_fragments.json")).unwrap();
+    let packets: Vec<_> = packets.iter().map(|s| hex::decode(s).unwrap()).collect();
+    let mut hub = make_test_hub();
+    hub.handle_packet(&packets[1]);
+    assert!(hub.available_rooms.is_empty());
+    assert_eq!(hub.notices.len(), 1);
+    hub.handle_packet(&packets[0]);
+    for packet in &packets[1..3] {
+        let events = hub.handle_packet(packet);
+        assert!(
+            matches!(events.as_slice(), [RrcEvent::RoomList { rooms, .. }] if rooms == &hub.available_rooms)
+        );
+    }
+    assert_eq!(hub.available_rooms["radio"].as_deref(), Some("Talk - FM"));
+    assert_eq!(hub.available_rooms["music"], None);
+    hub.handle_packet(&packets[3]);
+    assert_eq!(hub.available_rooms["radio"], None);
+    assert_eq!(hub.available_rooms.len(), 2);
+    assert_eq!(hub.notices.len(), 2);
+    hub.handle_packet(&packets[0]);
+    assert!(hub.available_rooms.is_empty());
+}
+
 fn who_packets() -> Vec<Vec<u8>> {
     let packets: Vec<String> = serde_json::from_slice(&load_fixture("who_prefix.json")).unwrap();
     packets.iter().map(|s| hex::decode(s).unwrap()).collect()

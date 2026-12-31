@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ciborium::value::Value;
 use sha2::{Digest as _, Sha256};
@@ -396,6 +397,24 @@ fn parse_room_list_notice(text: &str) -> Option<HashMap<String, Option<String>>>
     Some(rooms)
 }
 
+const LIST_FRAGMENT_WINDOW: Duration = Duration::from_secs(60);
+
+fn parse_list_fragment(text: &str) -> Option<(String, Option<String>)> {
+    let line = text.strip_prefix("  ")?;
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    if line.contains('\n') {
+        return None;
+    }
+    let (name, topic) = match line.split_once(" - ") {
+        Some((name, topic)) => (name, Some(topic.trim())),
+        None => (line, None),
+    };
+    if name.is_empty() || name.contains(char::is_whitespace) {
+        return None;
+    }
+    Some((name.to_lowercase(), crate::util::strip_modifiers(topic)))
+}
+
 pub struct RRCHubState {
     pub hub_hash: Vec<u8>,
     pub dest_name: String,
@@ -429,6 +448,7 @@ pub struct RRCHubState {
     pending_parts: HashSet<String>,
     silent_joins: HashSet<String>,
     silent_list_pending: usize,
+    list_fragment_until: Option<Instant>,
     silent_who_rooms: HashSet<String>,
     sent_ids: VecDeque<Vec<u8>>,
     pending_pings: HashMap<Vec<u8>, (u64, Option<String>)>,
@@ -493,6 +513,7 @@ impl RRCHubState {
             pending_parts: HashSet::new(),
             silent_joins: HashSet::new(),
             silent_list_pending: 0,
+            list_fragment_until: None,
             silent_who_rooms: HashSet::new(),
             sent_ids: VecDeque::with_capacity(SENT_IDS_CAPACITY),
             own_hash,
@@ -653,20 +674,30 @@ impl RRCHubState {
     }
 
     pub(crate) fn process_notice_text(&mut self, body: &str, events: &mut Vec<RrcEvent>) -> bool {
-        let parsed_list = parse_room_list_notice(body);
-        if let Some(rooms) = parsed_list {
-            self.available_rooms = rooms.clone();
+        self.process_notice_at(body, events, Instant::now())
+    }
+
+    fn process_notice_at(&mut self, body: &str, events: &mut Vec<RrcEvent>, now: Instant) -> bool {
+        let list_silent = if let Some(rooms) = parse_room_list_notice(body) {
+            self.available_rooms = rooms;
             let silent = self.silent_list_pending > 0;
-            if silent {
-                self.silent_list_pending = self.silent_list_pending.saturating_sub(1);
-            }
+            self.silent_list_pending = self.silent_list_pending.saturating_sub(1);
+            Some(silent)
+        } else if self.list_fragment_until.is_some_and(|until| now < until) {
+            parse_list_fragment(body).map(|(name, topic)| {
+                self.available_rooms.insert(name, topic);
+                true
+            })
+        } else {
+            None
+        };
+        if let Some(silent) = list_silent {
+            self.list_fragment_until = Some(now + LIST_FRAGMENT_WINDOW);
             events.push(RrcEvent::RoomList {
                 hub_hash: self.hub_hash.clone(),
-                rooms,
+                rooms: self.available_rooms.clone(),
             });
-            if silent {
-                return true;
-            }
+            return silent;
         }
 
         let parsed_who = parse_who_notice(body);
@@ -2334,6 +2365,26 @@ mod tests {
         assert_eq!(events.len(), 4);
         assert!(hub.available_rooms.contains_key("general"));
         assert_eq!(hub.members["general"].len(), 1);
+    }
+
+    #[test]
+    fn list_fragments_refresh_only_on_valid_lines() {
+        let mut hub = make_test_hub();
+        hub.silent_list_pending = 1;
+        let start = Instant::now();
+        let mut events = Vec::new();
+        let mut feed = |text, seconds| {
+            hub.process_notice_at(text, &mut events, start + Duration::from_secs(seconds))
+        };
+        assert!(feed("Registered public rooms:", 0));
+        assert!(feed("  one", 59));
+        assert!(feed("  two", 118));
+        for line in [" news", "   news", "  two words", "  news - a\nb", "  "] {
+            assert!(!feed(line, 177));
+        }
+        assert!(!feed("  late", 178));
+        assert_eq!(hub.available_rooms.len(), 2);
+        assert_eq!(events.len(), 3);
     }
 
     #[test]
