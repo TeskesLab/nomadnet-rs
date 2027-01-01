@@ -232,6 +232,8 @@ def generate_rrc(out):
     h3 = {"k": "notice", "s": src, "n": None, "t": "Welcome to TestHub", "ts": 1700000003000, "m": False}
     history_data = cbor_encode(h1) + cbor_encode(h2) + cbor_encode(h3)
     write_file(os.path.join(rrc_dir, "rrc_history_3entries.log"), history_data)
+    mixed = [dict(h1, t="old"), h1, h2, dict(h1, t="latest"), h3, 42]
+    write_file(os.path.join(rrc_dir, "history_mixed.cbor"), b"".join(map(cbor_encode, mixed)))
 
     # Hub registry: 2 hubs
     registry = {
