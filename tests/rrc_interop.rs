@@ -82,6 +82,21 @@ fn make_test_mgr(storage: std::path::PathBuf) -> RRCManager {
 }
 
 #[test]
+fn full_list_cleans_room_names_and_topics_in_wire_order() {
+    let mut hub = make_test_hub();
+    let events = hub.handle_packet(&load_fixture("list_clean.bin"));
+    assert_eq!(hub.available_rooms.len(), 4);
+    assert_eq!(hub.available_rooms["radio"].as_deref(), Some("Live"));
+    assert_eq!(hub.available_rooms["music"], None);
+    assert_eq!(hub.available_rooms["news"], None);
+    assert_eq!(hub.available_rooms["books"], None);
+    assert!(matches!(
+        events.as_slice(),
+        [RrcEvent::RoomList { rooms, .. }, RrcEvent::Notice { .. }] if rooms == &hub.available_rooms
+    ));
+}
+
+#[test]
 fn test_decode_python_hello_envelope() {
     let data = load_fixture("rrc_hello.cbor");
     let env = decode_envelope(&data).expect("failed to decode Python CBOR hello");

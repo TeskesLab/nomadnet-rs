@@ -372,26 +372,26 @@ fn parse_room_list_notice(text: &str) -> Option<HashMap<String, Option<String>>>
     if lines.is_empty() || !lines[0].trim().starts_with("Registered public rooms") {
         return None;
     }
-    let mut rooms = HashMap::new();
+    let mut topics = HashMap::new();
+    let mut names = Vec::new();
     for line in &lines[1..] {
         let s = line.trim();
         if s.is_empty() {
             continue;
         }
-        if let Some(idx) = s.find(" - ") {
-            let name = s[..idx].trim().trim_start_matches('#').to_lowercase();
-            let topic = s[idx + 3..].trim();
-            rooms.insert(
-                name,
-                if topic.is_empty() {
-                    None
-                } else {
-                    Some(topic.to_string())
-                },
-            );
-        } else {
-            let name = s.trim_start_matches('#').to_lowercase();
-            rooms.insert(name, None);
+        let (name, topic) = match s.split_once(" - ") {
+            Some((name, topic)) => (name.trim(), Some(topic.trim())),
+            None => (s, None),
+        };
+        let name = name.trim_start_matches('#').to_lowercase();
+        if topics.insert(name.clone(), topic).is_none() {
+            names.push(name);
+        }
+    }
+    let mut rooms = HashMap::new();
+    for name in names {
+        if let Some(clean) = crate::util::strip_modifiers(Some(&name)) {
+            rooms.insert(clean, crate::util::strip_modifiers(topics[&name]));
         }
     }
     Some(rooms)
@@ -2646,6 +2646,16 @@ mod tests {
         assert_eq!(rooms["general"], Some("General chat".to_string()));
         assert_eq!(rooms["random"], None);
         assert_eq!(rooms["help"], Some("Help & support".to_string()));
+    }
+
+    #[test]
+    fn list_updates_keep_first_position_before_cleaning() {
+        let rooms = parse_room_list_notice(
+            "Registered public rooms:\n#Ra\u{301}dio - First\nRadio - Second\nRa\u{301}dio - Third\n#\u{301}",
+        )
+        .unwrap();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms["radio"].as_deref(), Some("Second"));
     }
 
     #[test]
