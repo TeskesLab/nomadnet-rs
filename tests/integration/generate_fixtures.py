@@ -121,6 +121,10 @@ def generate_rrc(out):
     ]
     write_file(os.path.join(rrc_dir, "who_prefix.json"),
                json.dumps([cbor_encode(p).hex() for p in packets], indent=2) + "\n")
+    fragments = ["Registered public rooms:", "  Radio -  T\u0301alk - FM ", "  Music", "  RADIO"]
+    packets = [make_envelope(T_NOTICE, bytes(16), body=line) for line in fragments]
+    write_file(os.path.join(rrc_dir, "list_fragments.json"),
+               json.dumps([cbor_encode(p).hex() for p in packets], indent=2) + "\n")
     limits = []
     for kib in (None, 0, 1, 512):
         maximum = 262144 if kib is None else kib * 1024
