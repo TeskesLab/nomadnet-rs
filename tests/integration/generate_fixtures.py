@@ -168,6 +168,9 @@ def generate_rrc(out):
     write_file(os.path.join(rrc_dir, "rrc_action.cbor"), cbor_encode(action))
 
     # NOTICE
+    full_list = "Registered public rooms:\nRa\u0301dio - T\u0301alk - FM\n#MUSIC\nNews - \u0301\nBo\u0301oks\nRadio - Live\u0301"
+    write_file(os.path.join(rrc_dir, "list_clean.bin"),
+               cbor_encode(make_envelope(T_NOTICE, bytes(16), body=full_list)))
     notice = make_envelope(T_NOTICE, src, room="general", body="alice joined the room")
     write_file(os.path.join(rrc_dir, "rrc_notice.cbor"), cbor_encode(notice))
 
